@@ -21,13 +21,21 @@ PUBLIC_FILES = [
     "THIRD_PARTY_NOTICES.md",
     "requirements.txt",
     "app.py",
+    "appearance.py",
     "main.py",
     "database.py",
     "dataset.py",
     "engine.py",
+    "manifold_interpreter.py",
     "model_package.py",
     "models.py",
+    "process_lock.py",
     "segmentation.py",
+    "standard_phenotype.py",
+    "typical_appearance.py",
+    "typical_synthesizer.py",
+    "ui_taxon_comparison.py",
+    "unsupervised_phenotype.py",
     "run_haworthia.py",
     "install_haworthia.bat",
     "start_haworthia.bat",
@@ -36,6 +44,7 @@ PUBLIC_FILES = [
     "scripts/download_segmentation_models.py",
     "scripts/audit_release.py",
     "scripts/build_release_bundle.py",
+    "scripts/validate_ssl_result.py",
 ]
 
 
@@ -68,7 +77,7 @@ def build_archive(staging_root, archive_path):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--version", default="0.1.0")
+    parser.add_argument("--version", default="0.2.0")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
 

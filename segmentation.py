@@ -30,7 +30,8 @@ class SegmentationEngine:
         if self._ort is None:
             with self._lock:
                 if self._ort is None:
-                    os.environ.setdefault("OMP_NUM_THREADS", "4")
+                    default_threads = min(12, max(4, (os.cpu_count() or 8) * 3 // 4))
+                    os.environ.setdefault("OMP_NUM_THREADS", str(default_threads))
                     import onnxruntime as ort
 
                     self._ort = ort
@@ -43,12 +44,13 @@ class SegmentationEngine:
                     model_path = self.model_dir / f"{model_name}.onnx"
                     if not model_path.exists():
                         raise FileNotFoundError(f"Missing segmentation model: {model_path}")
+                    default_threads = min(12, max(4, (os.cpu_count() or 8) * 3 // 4))
                     options = self._ort.SessionOptions()
                     options.inter_op_num_threads = 1
-                    options.intra_op_num_threads = 4
+                    options.intra_op_num_threads = default_threads
                     options.execution_mode = self._ort.ExecutionMode.ORT_SEQUENTIAL
                     options.graph_optimization_level = (
-                        self._ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+                        self._ort.GraphOptimizationLevel.ORT_ENABLE_ALL
                     )
                     self._sessions[model_name] = self._ort.InferenceSession(
                         str(model_path),
@@ -188,28 +190,150 @@ class SegmentationEngine:
         }
 
     @staticmethod
-    def _keep_relevant_components(alpha, strict_alpha):
-        binary = alpha > 0.03
-        labels, component_count = ndimage.label(binary)
+    def _keep_relevant_components(alpha, strict_alpha=None):
+        """Lock onto the primary central rosette/clump and drop disconnected neighbor pots."""
+        del strict_alpha
+        core_binary = alpha > 0.12
+        labels, component_count = ndimage.label(core_binary)
         if component_count == 0:
-            return alpha
+            soft_binary = alpha > 0.03
+            s_labels, s_count = ndimage.label(soft_binary)
+            if s_count <= 1:
+                return alpha
+            labels, component_count = s_labels, s_count
 
         height, width = alpha.shape
-        center = np.zeros_like(binary)
-        center[height // 5: 4 * height // 5, width // 5: 4 * width // 5] = True
-        strict_binary = strict_alpha > 0.05
         minimum_area = max(16, int(alpha.size * 0.0005))
-        keep = np.zeros_like(binary)
+        yy, xx = np.indices((height, width), dtype=np.float32)
 
-        for component_id in range(1, component_count + 1):
-            component = labels == component_id
-            area = int(component.sum())
+        comp_stats = []
+        for cid in range(1, component_count + 1):
+            comp = labels == cid
+            area = int(comp.sum())
             if area < minimum_area:
                 continue
-            if (component & center).any() or (component & strict_binary).any():
-                keep |= component
+            weights = np.maximum(alpha[comp], 1e-3)
+            mass = float(weights.sum())
+            cx = float((xx[comp] * weights).sum() / mass)
+            cy = float((yy[comp] * weights).sum() / mass)
+            dx = (cx - 0.50 * width) / max(width, 1.0)
+            dy = (cy - 0.52 * height) / max(height, 1.0)
+            salience = mass * float(np.exp(-2.6 * (dx * dx + dy * dy)))
+            touches_border = bool(
+                comp[0, :].any()
+                or comp[-1, :].any()
+                or comp[:, 0].any()
+                or comp[:, -1].any()
+            )
+            comp_stats.append((salience, cid, cx, cy, area, touches_border))
 
-        return np.where(keep, alpha, 0.0)
+        if not comp_stats:
+            return alpha
+
+        comp_stats.sort(key=lambda item: item[0], reverse=True)
+        _, primary_cid, _, _, primary_area, _ = comp_stats[0]
+        primary_mask = labels == primary_cid
+
+        halo_radius = max(5, int(min(height, width) * 0.04))
+        primary_halo = ndimage.distance_transform_edt(~primary_mask) <= halo_radius
+
+        keep_core = primary_mask.copy()
+        for _, cid, cx, cy, area, touches_border in comp_stats[1:]:
+            comp = labels == cid
+            near_primary = bool((comp & primary_halo).any())
+            in_central_pot = (
+                abs(cx - 0.50 * width) <= 0.23 * width
+                and abs(cy - 0.52 * height) <= 0.23 * height
+                and not touches_border
+                and area >= primary_area * 0.04
+            )
+            if near_primary or in_central_pot:
+                keep_core |= comp
+
+        # Preserve delicate translucent marginal hairs attached to the kept core
+        feather_zone = ndimage.binary_dilation(keep_core, iterations=5)
+        soft_labels, soft_count = ndimage.label(alpha > 0.02)
+        if soft_count > 0:
+            allowed_soft = np.zeros_like(keep_core)
+            for scid in range(1, soft_count + 1):
+                scomp = soft_labels == scid
+                if (scomp & keep_core).any():
+                    allowed_soft |= (scomp & feather_zone) | keep_core
+            return np.where(allowed_soft, alpha, 0.0)
+        return np.where(feather_zone, alpha, 0.0)
+
+    @staticmethod
+    def _suppress_plastic_tags(rgb_image, alpha):
+        """
+        Strip protruding non-chlorophyll plant tags and printed tag-text ghosts via
+        morphological disk opening + chlorophyll & radial-asymmetry guards.
+        Never touches translucent windows inside the compact rosette silhouette.
+        """
+        fg = alpha > 0.12
+        fg_area = int(fg.sum())
+        if fg_area < 256:
+            return alpha
+
+        r_eq = float(np.sqrt(fg_area / np.pi))
+        r_open = max(6, int(round(0.36 * r_eq)))
+
+        # Exact O(N) Euclidean disk opening: compact rosette core survives; narrow tags/text stalks do not
+        eroded = ndimage.distance_transform_edt(fg) >= r_open
+        if not eroded.any():
+            return alpha
+        opened_core = ndimage.distance_transform_edt(~eroded) <= r_open
+        if int(opened_core.sum()) < int(fg_area * 0.35):
+            return alpha
+
+        # Absorb normal short marginal teeth, cilia, and acute leaf tips (<= 0.08 * r_eq)
+        tip_tol = max(3, int(round(0.08 * r_eq)))
+        dist_from_core = ndimage.distance_transform_edt(~opened_core)
+        safe_core = dist_from_core <= tip_tol
+
+        protrusions = fg & (~safe_core)
+        if not protrusions.any():
+            return alpha
+
+        rgb = np.asarray(rgb_image.convert("RGB"), dtype=np.float32) / 255.0
+        r_ch, g_ch, b_ch = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
+        green_excess = g_ch - 0.5 * (r_ch + b_ch)
+
+        p_labels, p_count = ndimage.label(protrusions)
+
+        long_all = 0
+        candidate_ids = []
+        for pid in range(1, p_count + 1):
+            comp = p_labels == pid
+            c_area = int(comp.sum())
+            if c_area < max(16, int(fg_area * 0.002)):
+                continue
+            max_reach = float(dist_from_core[comp].max())
+            if max_reach < max(8.0, 0.24 * r_eq):
+                continue
+            long_all += 1
+            # Real green narrow leaves have chlorophyll; plastic cards and black tag ink do not
+            g_p75 = float(np.percentile(green_excess[comp], 75))
+            if g_p75 < 0.028:
+                candidate_ids.append(pid)
+
+        # Symmetry guard: a sun-stressed purple/brown grassy plant has >=3 radial leaves,
+        # whereas a pot has only 1 (or at most 2) artificial plant tags sticking out.
+        if not candidate_ids or len(candidate_ids) > 2 or long_all >= 4:
+            return alpha
+
+        remove_mask = np.zeros_like(fg)
+        for pid in candidate_ids:
+            comp = p_labels == pid
+            # Trim cleanly back to opened_core boundary without biting into the rosette disc
+            expanded = ndimage.binary_dilation(comp, iterations=2) & fg & (~opened_core)
+            remove_mask |= expanded
+
+        if not remove_mask.any():
+            return alpha
+        cleaned = np.where(remove_mask, 0.0, alpha)
+        if float((cleaned > 0.10).sum()) < fg_area * 0.45:
+            return alpha
+        return SegmentationEngine._keep_relevant_components(cleaned)
 
     def segment(self, image, mode="adaptive", sensitivity=70):
         if mode not in self.MODES:
@@ -261,6 +385,9 @@ class SegmentationEngine:
             ):
                 final_alpha = strict_alpha
                 should_recover = False
+
+        final_alpha = self._keep_relevant_components(final_alpha)
+        final_alpha = self._suppress_plastic_tags(source, final_alpha)
 
         final_metrics = self.analyze_alpha(final_alpha, sensitivity)
         final_metrics.update({

@@ -1,10 +1,13 @@
 import io
+import json
 import secrets
 import shutil
 import sqlite3
 import threading
+import time
 import uuid
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 import torch
@@ -20,33 +23,38 @@ matplotlib.use('Agg') # 必须在引入 pyplot 之前强制切换后端
 import matplotlib.pyplot as plt
 from matplotlib import font_manager
 
-for _font_path in ("C:/Windows/Fonts/NotoSansSC-VF.ttf", "C:/Windows/Fonts/simhei.ttf"):
+for _font_path in ("C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/simhei.ttf"):
     if os.path.exists(_font_path):
         font_manager.fontManager.addfont(_font_path)
-plt.rcParams["font.sans-serif"] = ["Noto Sans SC", "SimHei", "DejaVu Sans"]
+plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu Sans"]
 plt.rcParams["axes.unicode_minus"] = False
 from fastapi.responses import Response
+from concurrent.futures import ThreadPoolExecutor
 from sklearn.manifold import MDS
-from scipy.cluster.hierarchy import dendrogram, linkage
+from scipy.cluster.hierarchy import dendrogram, linkage, set_link_color_palette
+from scipy.sparse.csgraph import minimum_spanning_tree, shortest_path
 try:
     import networkx as nx
 except ImportError:  # Keep the rest of the inference service usable without the graph extra.
     nx = None
 
 import base64
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 
 from database import (
     insert_taxonomy, get_image_count_by_tax, insert_image_record,
     get_taxonomy_records, delete_taxonomy_cascade, get_all_image_records,
     get_all_cluster_prototypes, get_image_record, get_image_records_by_tax,
-    delete_image_record, get_database_overview, DB_PATH, IMG_DIR
+    get_image_records_page, get_taxonomy_records_with_counts,
+    delete_image_record, get_database_overview, get_recent_operations,
+    log_operation, DB_PATH, IMG_DIR
 )
 
 from database import init_db, get_all_prototypes
-from models import TemperamentOmicsNet
+from models import EMBEDDING_DIM, TemperamentOmicsNet, score_with_component_reranking
 from dataset import val_transforms
 from engine import diagnose_attention, rebuild_prototypes, run_training_loop
+from manifold_interpreter import manifold_interpreter
 from model_package import (
     MAX_PACKAGE_BYTES,
     ModelPackageError,
@@ -56,6 +64,28 @@ from model_package import (
     write_bytes_atomic,
 )
 from segmentation import segmentation_engine
+from appearance import (
+    generate_appearances,
+    generate_species_appearances,
+    load_appearance_model,
+    run_appearance_training,
+)
+from process_lock import ProcessFileLock
+from typical_appearance import discover_typical_modes
+from unsupervised_phenotype import (
+    build_ssl_index,
+    create_ssl_report,
+    load_ssl_index,
+    load_ssl_model,
+    run_ssl_training,
+)
+from standard_phenotype import (
+    measure_display_metrics,
+    score_display_suitability,
+    silhouette_probability_image,
+    standardized_specimen_image,
+)
+from typical_synthesizer import synthesize_mode_typical_appearance
 
 HAS_SEGMENTATION_MODELS = segmentation_engine.available
 
@@ -66,9 +96,55 @@ MODEL_PATH = str(Path(os.getenv("HAWORTHIA_MODEL_PATH", "model_base.pth")).expan
 CHKPT_BASE_PATH = str(
     Path(os.getenv("HAWORTHIA_CHECKPOINT_PATH", "checkpoint_base.pth")).expanduser()
 )
+APPEARANCE_MODEL_PATH = str(
+    Path(
+        os.getenv(
+            "HAWORTHIA_APPEARANCE_MODEL_PATH",
+            "appearance_multimodal_model.pth",
+        )
+    ).expanduser()
+)
+APPEARANCE_CHECKPOINT_PATH = str(
+    Path(
+        os.getenv(
+            "HAWORTHIA_APPEARANCE_CHECKPOINT_PATH",
+            "appearance_multimodal_checkpoint.pth",
+        )
+    ).expanduser()
+)
+SSL_MODEL_PATH = str(
+    Path(
+        os.getenv("HAWORTHIA_SSL_MODEL_PATH", "phenotype_ssl_model.pth")
+    ).expanduser()
+)
+SSL_CHECKPOINT_PATH = str(
+    Path(
+        os.getenv(
+            "HAWORTHIA_SSL_CHECKPOINT_PATH",
+            "phenotype_ssl_checkpoint.pth",
+        )
+    ).expanduser()
+)
+SSL_INDEX_PATH = str(
+    Path(
+        os.getenv("HAWORTHIA_SSL_INDEX_PATH", "phenotype_ssl_index.pth")
+    ).expanduser()
+)
+RUNTIME_DIR = Path(os.getenv("HAWORTHIA_RUNTIME_DIR", ".haworthia_runtime")).expanduser()
+APPEARANCE_STATE_PATH = RUNTIME_DIR / "appearance_multimodal_training.json"
+SSL_STATE_PATH = RUNTIME_DIR / "phenotype_ssl_training.json"
+RESEGMENT_STATE_PATH = RUNTIME_DIR / "resegment_checkpoint.json"
 MODEL_IMPORT_TOKEN = secrets.token_urlsafe(32)
 
+backend_instance_lock = ProcessFileLock(RUNTIME_DIR / "backend.lock")
+appearance_state_file_lock = threading.Lock()
+ssl_state_file_lock = threading.Lock()
+resegment_state_file_lock = threading.Lock()
+
 gpu_lock = threading.Lock()
+typical_feature_cache_lock = threading.Lock()
+typical_feature_cache = OrderedDict()
+TYPICAL_FEATURE_CACHE_LIMIT = 64
 training_state = {
     "is_training": False,
     "current_epoch": 0,
@@ -84,6 +160,7 @@ maintenance_state = {
 }
 segmentation_state = {
     "is_running": False,
+    "stop_requested": False,
     "status": "idle",
     "message": "",
     "current": 0,
@@ -92,10 +169,247 @@ segmentation_state = {
     "recovered": 0,
     "failed": 0,
     "backup_path": "",
+    "eta_seconds": None,
+}
+appearance_state = {
+    "is_training": False,
+    "current_epoch": 0,
+    "total_epochs": 0,
+    "loss": 0.0,
+    "rgb_loss": 0.0,
+    "alpha_loss": 0.0,
+    "multiscale_loss": 0.0,
+    "detail_loss": 0.0,
+    "dice_loss": 0.0,
+    "edge_loss": 0.0,
+    "kl_loss": 0.0,
+    "learning_rate": 0.0,
+    "beta": 0.0,
+    "status": "idle",
+    "message": "",
+    "sample_count": 0,
+    "taxon_count": 0,
+    "mode_count": 0,
+    "mode_preparation_current": 0,
+    "mode_preparation_total": 0,
+    "quality_summary": {},
+}
+ssl_state = {
+    "is_running": False,
+    "is_training": False,
+    "is_indexing": False,
+    "current_epoch": 0,
+    "total_epochs": 0,
+    "loss": 0.0,
+    "invariance_loss": 0.0,
+    "redundancy_loss": 0.0,
+    "patch_loss": 0.0,
+    "patch_variance_loss": 0.0,
+    "patch_covariance_loss": 0.0,
+    "mask_loss": 0.0,
+    "learning_rate": 0.0,
+    "status": "idle",
+    "message": "",
+    "sample_count": 0,
+    "taxon_count": 0,
+    "resolution": 224,
+    "index_current": 0,
+    "index_total": 0,
+    "quality_summary": {},
 }
 
 model = None
 model_weights_loaded = False
+appearance_model = None
+appearance_bundle = None
+appearance_model_loaded = False
+ssl_model = None
+ssl_bundle = None
+ssl_model_loaded = False
+ssl_index = None
+
+
+def _persist_ssl_state():
+    payload = {
+        **dict(ssl_state),
+        "pid": os.getpid(),
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    with ssl_state_file_lock:
+        SSL_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        serialized = json.dumps(payload, ensure_ascii=False, indent=2)
+        for attempt in range(4):
+            temporary = SSL_STATE_PATH.with_name(
+                SSL_STATE_PATH.name
+                + f".{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp"
+            )
+            try:
+                temporary.write_text(serialized, encoding="utf-8")
+                os.replace(temporary, SSL_STATE_PATH)
+                return True
+            except OSError:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if attempt < 3:
+                    time.sleep(0.05 * (attempt + 1))
+        return False
+
+
+def _restore_ssl_state():
+    if not SSL_STATE_PATH.is_file():
+        return False
+    try:
+        saved = json.loads(SSL_STATE_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    for key in ssl_state:
+        if key in saved:
+            ssl_state[key] = saved[key]
+    if ssl_state.get("status") in ("running", "queued", "indexing"):
+        ssl_state.update({
+            "is_running": False,
+            "is_training": False,
+            "is_indexing": False,
+            "status": "interrupted",
+            "message": (
+                "计算引擎曾在无监督任务期间退出。训练断点和已完成索引均保持不变。"
+            ),
+        })
+        _persist_ssl_state()
+    return True
+
+
+def _persist_appearance_state():
+    payload = {
+        **dict(appearance_state),
+        "pid": os.getpid(),
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    with appearance_state_file_lock:
+        APPEARANCE_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        serialized = json.dumps(payload, ensure_ascii=False, indent=2)
+        for attempt in range(4):
+            temporary = APPEARANCE_STATE_PATH.with_name(
+                APPEARANCE_STATE_PATH.name
+                + f".{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp"
+            )
+            try:
+                temporary.write_text(serialized, encoding="utf-8")
+                os.replace(temporary, APPEARANCE_STATE_PATH)
+                return True
+            except OSError:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if attempt < 3:
+                    time.sleep(0.05 * (attempt + 1))
+        # Progress persistence is diagnostic. A transient Windows file lock
+        # must never terminate a healthy GPU training task.
+        return False
+
+
+def _restore_appearance_state():
+    if not APPEARANCE_STATE_PATH.is_file():
+        return False
+    try:
+        saved = json.loads(APPEARANCE_STATE_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    for key in appearance_state:
+        if key in saved:
+            appearance_state[key] = saved[key]
+    if appearance_state.get("status") in ("running", "queued"):
+        appearance_state.update({
+            "is_training": False,
+            "status": "interrupted",
+            "message": (
+                "计算引擎曾在训练期间退出。已保留最近断点，"
+                "请选择从最近断点续训。"
+            ),
+        })
+        _persist_appearance_state()
+    elif (
+        appearance_state.get("status") == "stopped"
+        and int(appearance_state.get("current_epoch", 0)) == 0
+        and not Path(APPEARANCE_CHECKPOINT_PATH).is_file()
+    ):
+        appearance_state["message"] = (
+            "任务已在进入首轮训练前安全停止；未创建断点或成品模型。"
+        )
+        _persist_appearance_state()
+    return True
+
+
+def _recover_appearance_state_from_artifacts():
+    model_path = Path(APPEARANCE_MODEL_PATH)
+    checkpoint_path = Path(APPEARANCE_CHECKPOINT_PATH)
+    if not model_path.is_file() and not checkpoint_path.is_file():
+        return
+
+    recovered = {}
+    if appearance_bundle:
+        trained_epochs = int(appearance_bundle.get("trained_epochs", 0))
+        recovered.update({
+            "current_epoch": trained_epochs,
+            "total_epochs": trained_epochs,
+            "sample_count": int(appearance_bundle.get("sample_count", 0)),
+            "taxon_count": len(appearance_bundle.get("catalog", [])),
+            "quality_summary": appearance_bundle.get("quality_summary", {}),
+            "status": "completed",
+            "mode_count": len(appearance_bundle.get("mode_catalog", [])),
+            "message": f"已加载训练完成的 {trained_epochs} 代多模式生成器。",
+        })
+        history = appearance_bundle.get("history", [])
+        if history:
+            recovered.update(history[-1])
+
+    checkpoint_is_newer = checkpoint_path.is_file() and (
+        not model_path.is_file()
+        or checkpoint_path.stat().st_mtime > model_path.stat().st_mtime
+    )
+    if checkpoint_is_newer:
+        try:
+            checkpoint = torch.load(
+                checkpoint_path, map_location="cpu", weights_only=True
+            )
+            checkpoint_epoch = int(checkpoint.get("epoch", -1)) + 1
+            recovered.update({
+                "current_epoch": checkpoint_epoch,
+                "total_epochs": int(checkpoint.get("target_epochs", 0)),
+                "sample_count": int(checkpoint.get("sample_count", 0)),
+                "taxon_count": len(checkpoint.get("catalog", [])),
+                "mode_count": len(
+                    checkpoint.get("mode_manifest", {}).get("modes", [])
+                ),
+                "quality_summary": checkpoint.get("quality_summary", {}),
+                "status": "interrupted",
+                "message": (
+                    f"发现更新的未完成断点（已完成 {checkpoint_epoch} 代）。"
+                    "当前成品模型保持不变，可选择从最近断点续训。"
+                ),
+            })
+            history = checkpoint.get("history", [])
+            if history:
+                recovered.update({
+                    key: value
+                    for key, value in history[-1].items()
+                    if key != "epoch"
+                })
+        except Exception:
+            pass
+
+    appearance_state.update(recovered)
+    appearance_state["is_training"] = False
+    _persist_appearance_state()
+
+
+def _start_worker(target, *args):
+    worker = threading.Thread(target=target, args=args, daemon=True)
+    worker.start()
+    return worker
 
 
 def remove_background(image, mode="adaptive", sensitivity=70, return_metrics=False):
@@ -136,19 +450,127 @@ def encode_preview(image, checker=False, size=220):
     return base64.b64encode(buffer.getvalue()).decode("utf-8")
 
 
+def _open_rgb_with_exif(source) -> Image.Image:
+    """Decode an image path or byte payload, apply EXIF orientation transpose, and return RGB."""
+    try:
+        src_obj = io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source
+        with Image.open(src_obj) as raw_img:
+            return ImageOps.exif_transpose(raw_img).convert("RGB")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"无法解析图像文件：{exc}") from exc
+
+
+@lru_cache(maxsize=1024)
+def _cached_original_preview(path, modified_ns):
+    del modified_ns
+    with Image.open(path) as image:
+        return encode_preview(ImageOps.exif_transpose(image))
+
+
+@lru_cache(maxsize=1024)
+def _cached_segment_preview(path, modified_ns, sensitivity):
+    del modified_ns
+    with Image.open(path) as image:
+        rgba = image.convert("RGBA")
+        metrics = segmentation_engine.analyze_alpha(
+            rgba.getchannel("A"), sensitivity
+        )
+        return encode_preview(rgba, checker=True), metrics
+
+
+def _clear_preview_cache():
+    _cached_original_preview.cache_clear()
+    _cached_segment_preview.cache_clear()
+
+
+def _record_operation(*args, **kwargs):
+    """Keep audit logging from turning a completed image operation into an API error."""
+    try:
+        return log_operation(*args, **kwargs)
+    except sqlite3.Error:
+        return None
+
+
 @app.on_event("startup")
 def startup_event():
+    if not backend_instance_lock.acquire():
+        raise RuntimeError(
+            "Another Haworthia OMICS backend is already running for this workspace."
+        )
     init_db()
     global model, model_weights_loaded
+    global appearance_model, appearance_bundle, appearance_model_loaded
+    global ssl_model, ssl_bundle, ssl_model_loaded, ssl_index
+    state_restored = _restore_appearance_state()
+    ssl_state_restored = _restore_ssl_state()
     Path(MODEL_PATH).parent.mkdir(parents=True, exist_ok=True)
     Path(CHKPT_BASE_PATH).parent.mkdir(parents=True, exist_ok=True)
     model = TemperamentOmicsNet().to(DEVICE)
     if os.path.exists(MODEL_PATH):
-        model.load_state_dict(torch.load(MODEL_PATH, map_location=DEVICE, weights_only=True))
-        model_weights_loaded = True
+        try:
+            model.load_state_dict(torch.load(MODEL_PATH, map_location=DEVICE, weights_only=True))
+            model_weights_loaded = True
+        except Exception:
+            model_weights_loaded = False
+            training_state["message"] = (
+                "检测到磁盘上的旧版模型权重与当前DINOv2双路架构不兼容，"
+                "请在表型模型训练页重新训练（开训前会自动备份旧模型与数据库）。"
+            )
     else:
         model_weights_loaded = False
     model.eval()
+
+    try:
+        appearance_model, appearance_bundle = load_appearance_model(
+            APPEARANCE_MODEL_PATH, DEVICE
+        )
+        appearance_model_loaded = appearance_model is not None
+    except Exception as exc:
+        appearance_model = None
+        appearance_bundle = None
+        appearance_model_loaded = False
+        appearance_state.update({
+            "status": "failed",
+            "message": f"多模式生成器加载失败：{exc}",
+        })
+    if not state_restored:
+        _recover_appearance_state_from_artifacts()
+
+    try:
+        ssl_model, ssl_bundle = load_ssl_model(SSL_MODEL_PATH, "cpu")
+        ssl_model_loaded = ssl_model is not None
+    except Exception as exc:
+        ssl_model = None
+        ssl_bundle = None
+        ssl_model_loaded = False
+        ssl_state.update({
+            "status": "failed",
+            "message": f"无监督共性编码器加载失败：{exc}",
+        })
+    try:
+        ssl_index = load_ssl_index(SSL_INDEX_PATH)
+    except Exception as exc:
+        ssl_index = None
+        ssl_state.update({
+            "status": "failed",
+            "message": f"无监督图库索引加载失败：{exc}",
+        })
+    if not ssl_state_restored and ssl_bundle:
+        ssl_state.update({
+            "current_epoch": int(ssl_bundle.get("trained_epochs", 0)),
+            "total_epochs": int(ssl_bundle.get("trained_epochs", 0)),
+            "sample_count": int(ssl_bundle.get("sample_count", 0)),
+            "taxon_count": int(ssl_bundle.get("taxon_count", 0)),
+            "resolution": int(ssl_bundle.get("resolution", 224)),
+            "status": "completed",
+            "message": "已加载无监督共性编码器。",
+        })
+        _persist_ssl_state()
+
+
+@app.on_event("shutdown")
+def shutdown_event():
+    backend_instance_lock.release()
 
 
 def require_trained_model():
@@ -211,21 +633,46 @@ def _restore_database(backup_path, target_path):
 
 
 class TrainRequest(BaseModel):
-    epochs: int = Field(default=300, ge=1, le=1000)
-    alpha: float = Field(default=0.05, ge=0.0, le=0.5)
+    epochs: int = Field(default=120, ge=1, le=1000)
+    alpha: float = Field(default=0.0, ge=0.0, le=0.5)
     p_classes: int = Field(default=16, ge=2, le=128)
     k_instances: int = Field(default=4, ge=2, le=16)
     resume: bool = False
+    reset_model: bool = False
     max_lambda_orth: float = Field(default=0.02, ge=0.0, le=0.2)
     lambda_tv: float = Field(default=0.05, ge=0.0, le=0.5)
     lambda_entropy: float = Field(default=0.05, ge=0.0, le=0.5)
     target_attention_entropy: float = Field(default=0.55, ge=0.0, le=1.0)
-    prototypes_per_taxon: int = Field(default=3, ge=1, le=6)
+    prototypes_per_taxon: int = Field(default=0, ge=0, le=12)
     quality_aware: bool = True
+    polymorphic_tau: float = Field(default=0.15, ge=0.0, le=0.6)
+    neighbor_fraction: float = Field(default=0.35, ge=0.0, le=0.5)
+
+
+class AppearanceTrainRequest(BaseModel):
+    epochs: int = Field(default=160, ge=1, le=500)
+    batch_size: int = Field(default=32, ge=4, le=128)
+    learning_rate: float = Field(default=2e-4, ge=1e-5, le=2e-3)
+    beta: float = Field(default=0.001, ge=0.0, le=0.1)
+    resolution: int = Field(default=128, ge=64, le=256, multiple_of=16)
+    latent_dim: int = Field(default=64, ge=16, le=256)
+    resume: bool = False
+
+
+class SSLTrainRequest(BaseModel):
+    epochs: int = Field(default=120, ge=1, le=500)
+    batch_size: int = Field(default=32, ge=8, le=128)
+    learning_rate: float = Field(default=3e-4, ge=1e-5, le=2e-3)
+    resolution: int = Field(default=224, ge=128, le=320, multiple_of=32)
+    resume: bool = False
+
+
+class SSLIndexRequest(BaseModel):
+    batch_size: int = Field(default=32, ge=8, le=128)
 
 
 class PrototypeRequest(BaseModel):
-    prototypes_per_taxon: int = Field(default=3, ge=1, le=6)
+    prototypes_per_taxon: int = Field(default=0, ge=0, le=12)
 
 
 class SnapshotRequest(BaseModel):
@@ -237,6 +684,7 @@ class ResegmentRequest(BaseModel):
     sensitivity: int = Field(default=70, ge=0, le=100)
     scope: Literal["suspicious", "all"] = "suspicious"
     backup_existing: bool = True
+    resume: bool = False
 
 
 class SegmentationRestoreRequest(BaseModel):
@@ -249,7 +697,7 @@ class IndividualResegmentRequest(BaseModel):
 
 
 def background_training_task(req: TrainRequest):
-    global training_state, model_weights_loaded
+    global model, training_state, model_weights_loaded
     if not gpu_lock.acquire(blocking=False):
         training_state.update({
             "is_training": False, "status": "failed", "message": "GPU 已被锁定"
@@ -257,11 +705,27 @@ def background_training_task(req: TrainRequest):
         return
 
     try:
+        need_legacy_backup = (not model_weights_loaded) and os.path.exists(MODEL_PATH)
+        if (req.reset_model and not req.resume) or need_legacy_backup:
+            tag = "legacy_before_dinov2" if need_legacy_backup else "before_reset"
+            backup_dir = Path("backups") / f"{tag}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            if os.path.exists(MODEL_PATH) or os.path.exists(CHKPT_BASE_PATH):
+                backup_dir.mkdir(parents=True, exist_ok=True)
+                if os.path.exists(MODEL_PATH):
+                    shutil.copy2(MODEL_PATH, backup_dir / Path(MODEL_PATH).name)
+                if os.path.exists(CHKPT_BASE_PATH):
+                    shutil.copy2(CHKPT_BASE_PATH, backup_dir / Path(CHKPT_BASE_PATH).name)
+                if os.path.exists(DB_PATH):
+                    _backup_database(DB_PATH, str(backup_dir / Path(DB_PATH).name))
+            if req.reset_model and not req.resume:
+                model = TemperamentOmicsNet().to(DEVICE)
+                model_weights_loaded = False
+
         training_state.update({
             "total_epochs": req.epochs,
             "current_epoch": 0,
             "status": "running",
-            "message": "流形度量收敛中..."
+            "message": "对比表型模型训练进行中..."
         })
 
         # 将新参数透传至计算引擎
@@ -282,6 +746,8 @@ def background_training_task(req: TrainRequest):
             target_attention_entropy=req.target_attention_entropy,
             prototypes_per_taxon=req.prototypes_per_taxon,
             quality_aware=req.quality_aware,
+            polymorphic_tau=req.polymorphic_tau,
+            neighbor_fraction=req.neighbor_fraction,
         )
         if completed:
             model_weights_loaded = True
@@ -296,15 +762,17 @@ def background_training_task(req: TrainRequest):
         gpu_lock.release()
 
 @app.post("/api/train/start")
-def start_training(req: TrainRequest, background_tasks: BackgroundTasks):
+def start_training(req: TrainRequest):
     if (
         training_state["is_training"]
+        or appearance_state["is_training"]
+        or ssl_state["is_running"]
         or maintenance_state["is_running"]
         or segmentation_state["is_running"]
     ):
         raise HTTPException(status_code=400, detail="训练流正在运行。")
     training_state.update({"is_training": True, "status": "queued", "message": "训练任务排队中..."})
-    background_tasks.add_task(background_training_task, req)
+    _start_worker(background_training_task, req)
     return {"message": "GPU 训练指令已下达"}
 
 
@@ -315,6 +783,520 @@ def get_status():
         "model_weights_loaded": bool(model_weights_loaded),
         "checkpoint_available": Path(CHKPT_BASE_PATH).is_file(),
     }
+
+
+def background_appearance_training(req: AppearanceTrainRequest):
+    global appearance_model, appearance_bundle, appearance_model_loaded
+    if not gpu_lock.acquire(blocking=False):
+        appearance_state.update({
+            "is_training": False,
+            "status": "failed",
+            "message": "GPU 已被其他任务锁定。",
+        })
+        _persist_appearance_state()
+        return
+
+    try:
+        appearance_state.update({
+            "is_training": True,
+            "current_epoch": 0,
+            "total_epochs": req.epochs,
+            "status": "running",
+            "message": "正在用当前表型模型自动发现各变种的数据模式...",
+        })
+        _persist_appearance_state()
+        mode_manifest = _build_appearance_mode_manifest(
+            state_bus=appearance_state,
+            progress_callback=_persist_appearance_state,
+        )
+        trained_model, trained_bundle, completed = run_appearance_training(
+            device=DEVICE,
+            state_bus=appearance_state,
+            target_epochs=req.epochs,
+            batch_size=req.batch_size,
+            learning_rate=req.learning_rate,
+            beta=req.beta,
+            resolution=req.resolution,
+            latent_dim=req.latent_dim,
+            resume=req.resume,
+            model_path=APPEARANCE_MODEL_PATH,
+            checkpoint_path=APPEARANCE_CHECKPOINT_PATH,
+            db_path=DB_PATH,
+            quality_aware=True,
+            mode_manifest=mode_manifest,
+            progress_callback=_persist_appearance_state,
+        )
+        if completed:
+            appearance_model = trained_model
+            appearance_bundle = trained_bundle
+            appearance_model_loaded = True
+            appearance_state.update({
+                "status": "completed",
+                "message": "多模式生成器训练完成，各变种模式中心已保存。",
+            })
+        else:
+            appearance_state["status"] = "stopped"
+    except Exception as exc:
+        appearance_state.update({"status": "failed", "message": str(exc)})
+    finally:
+        if appearance_model is not None:
+            appearance_model.eval()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        appearance_state["is_training"] = False
+        _persist_appearance_state()
+        gpu_lock.release()
+
+
+@app.post("/api/appearance/train/start")
+def start_appearance_training(
+        req: AppearanceTrainRequest,
+):
+    if (
+        appearance_state["is_training"]
+        or training_state["is_training"]
+        or ssl_state["is_running"]
+        or maintenance_state["is_running"]
+        or segmentation_state["is_running"]
+    ):
+        raise HTTPException(status_code=409, detail="已有训练或维护任务正在运行。")
+    require_trained_model()
+    appearance_state.update({
+        "is_training": True,
+        "status": "queued",
+        "message": "多模式生成器训练任务排队中...",
+        "total_epochs": req.epochs,
+    })
+    _persist_appearance_state()
+    _start_worker(background_appearance_training, req)
+    return {"message": "多模式生成器训练任务已启动。"}
+
+
+@app.post("/api/appearance/train/stop")
+def stop_appearance_training():
+    if appearance_state["is_training"]:
+        appearance_state["is_training"] = False
+        _persist_appearance_state()
+        return {"message": "已发送安全停止信号；当前批次结束后保存断点。"}
+    return {"message": "当前没有多模式生成器训练任务。"}
+
+
+@app.get("/api/appearance/status")
+def get_appearance_status():
+    metadata = {}
+    if appearance_bundle:
+        history = appearance_bundle.get("history", [])
+        finite_history = all(
+            np.isfinite(value)
+            for row in history
+            for value in row.values()
+            if isinstance(value, (int, float))
+        )
+        metadata = {
+            "trained_at": appearance_bundle.get("trained_at"),
+            "trained_epochs": appearance_bundle.get("trained_epochs", 0),
+            "sample_count": appearance_bundle.get("sample_count", 0),
+            "taxon_count": len(appearance_bundle.get("catalog", [])),
+            "mode_count": len(appearance_bundle.get("mode_catalog", [])),
+            "resolution": appearance_bundle.get("config", {}).get("resolution"),
+            "latent_dim": appearance_bundle.get("config", {}).get("latent_dim"),
+            "quality_summary": appearance_bundle.get("quality_summary", {}),
+            "loss_history_finite": finite_history,
+            "format_version": appearance_bundle.get("format_version"),
+            "method": "mode_conditioned_contour_first_vae",
+        }
+    return {
+        **appearance_state,
+        "device": str(DEVICE),
+        "model_loaded": bool(appearance_model_loaded),
+        "checkpoint_available": Path(APPEARANCE_CHECKPOINT_PATH).is_file(),
+        "model_file": _model_file_info(APPEARANCE_MODEL_PATH),
+        "checkpoint_file": _model_file_info(APPEARANCE_CHECKPOINT_PATH),
+        "metadata": metadata,
+        "state_updated_at": (
+            datetime.fromtimestamp(APPEARANCE_STATE_PATH.stat().st_mtime).isoformat(
+                timespec="seconds"
+            )
+            if APPEARANCE_STATE_PATH.is_file() else None
+        ),
+    }
+
+
+@app.get("/api/appearance/catalog")
+def get_appearance_catalog():
+    if not appearance_model_loaded or not appearance_bundle:
+        return []
+    return appearance_bundle.get("catalog", [])
+
+
+def _background_ssl_index(batch_size=32):
+    global ssl_index
+    if ssl_model is None:
+        raise RuntimeError("尚无可用的无监督共性编码器。")
+    ssl_state.update({
+        "is_indexing": True,
+        "status": "indexing",
+        "index_current": 0,
+        "index_total": 0,
+        "message": "正在准备无监督图库索引...",
+    })
+    _persist_ssl_state()
+    new_index = build_ssl_index(
+        ssl_model,
+        DEVICE,
+        SSL_INDEX_PATH,
+        db_path=DB_PATH,
+        resolution=int(ssl_bundle.get("resolution", 224)),
+        batch_size=int(batch_size),
+        state_bus=ssl_state,
+        progress_callback=_persist_ssl_state,
+    )
+    ssl_index = new_index
+    ssl_state.update({
+        "sample_count": len(new_index.get("records", [])),
+        "taxon_count": len(new_index.get("catalog", [])),
+        "status": "completed",
+        "message": "无监督编码器与图库索引已就绪。",
+    })
+
+
+def background_ssl_training(req: SSLTrainRequest):
+    global ssl_model, ssl_bundle, ssl_model_loaded
+    if not gpu_lock.acquire(blocking=False):
+        ssl_state.update({
+            "is_running": False,
+            "is_training": False,
+            "status": "failed",
+            "message": "GPU 已被其他任务锁定。",
+        })
+        _persist_ssl_state()
+        return
+    try:
+        ssl_state.update({
+            "is_running": True,
+            "is_training": True,
+            "is_indexing": False,
+            "current_epoch": 0,
+            "total_epochs": req.epochs,
+            "status": "running",
+            "message": "无监督共性编码器正在初始化...",
+        })
+        _persist_ssl_state()
+        trained_model, trained_bundle, completed = run_ssl_training(
+            device=DEVICE,
+            state_bus=ssl_state,
+            target_epochs=req.epochs,
+            batch_size=req.batch_size,
+            learning_rate=req.learning_rate,
+            model_path=SSL_MODEL_PATH,
+            checkpoint_path=SSL_CHECKPOINT_PATH,
+            db_path=DB_PATH,
+            resolution=req.resolution,
+            resume=req.resume,
+            progress_callback=_persist_ssl_state,
+        )
+        if completed:
+            ssl_model = trained_model
+            ssl_bundle = trained_bundle
+            ssl_model_loaded = True
+            ssl_state["is_training"] = False
+            _background_ssl_index(batch_size=req.batch_size)
+        else:
+            ssl_state.update({
+                "status": "stopped",
+                "message": "无监督训练已安全停止，最近断点已保存。",
+            })
+    except Exception as exc:
+        ssl_state.update({"status": "failed", "message": str(exc)})
+    finally:
+        if ssl_model is not None:
+            ssl_model.eval().cpu()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        ssl_state.update({
+            "is_running": False,
+            "is_training": False,
+            "is_indexing": False,
+        })
+        _persist_ssl_state()
+        gpu_lock.release()
+
+
+def background_ssl_index(req: SSLIndexRequest):
+    if not gpu_lock.acquire(blocking=False):
+        ssl_state.update({
+            "is_running": False,
+            "is_indexing": False,
+            "status": "failed",
+            "message": "GPU 已被其他任务锁定。",
+        })
+        _persist_ssl_state()
+        return
+    try:
+        ssl_state.update({
+            "is_running": True,
+            "is_training": False,
+            "is_indexing": True,
+        })
+        _background_ssl_index(batch_size=req.batch_size)
+    except Exception as exc:
+        ssl_state.update({"status": "failed", "message": str(exc)})
+    finally:
+        if ssl_model is not None:
+            ssl_model.eval().cpu()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        ssl_state.update({"is_running": False, "is_indexing": False})
+        _persist_ssl_state()
+        gpu_lock.release()
+
+
+@app.post("/api/ssl/train/start")
+def start_ssl_training(req: SSLTrainRequest):
+    if (
+        ssl_state["is_running"]
+        or training_state["is_training"]
+        or appearance_state["is_training"]
+        or maintenance_state["is_running"]
+        or segmentation_state["is_running"]
+    ):
+        raise HTTPException(status_code=409, detail="已有训练或维护任务正在运行。")
+    ssl_state.update({
+        "is_running": True,
+        "is_training": True,
+        "is_indexing": False,
+        "status": "queued",
+        "message": "无监督共性训练任务排队中...",
+        "total_epochs": req.epochs,
+    })
+    _persist_ssl_state()
+    _start_worker(background_ssl_training, req)
+    return {"message": "无监督共性训练已启动。"}
+
+
+@app.post("/api/ssl/train/stop")
+def stop_ssl_training():
+    if ssl_state["is_training"]:
+        ssl_state["is_training"] = False
+        ssl_state["message"] = "已发送安全停止信号；当前批次结束后保存断点。"
+        _persist_ssl_state()
+        return {"message": ssl_state["message"]}
+    return {"message": "当前没有无监督编码器训练任务。"}
+
+
+@app.post("/api/ssl/index/rebuild")
+def rebuild_ssl_index(req: SSLIndexRequest):
+    if not ssl_model_loaded or ssl_model is None or ssl_bundle is None:
+        raise HTTPException(status_code=409, detail="请先训练无监督共性编码器。")
+    if (
+        ssl_state["is_running"]
+        or training_state["is_training"]
+        or appearance_state["is_training"]
+        or maintenance_state["is_running"]
+        or segmentation_state["is_running"]
+    ):
+        raise HTTPException(status_code=409, detail="已有训练或维护任务正在运行。")
+    ssl_state.update({
+        "is_running": True,
+        "is_training": False,
+        "is_indexing": True,
+        "status": "queued",
+        "message": "无监督图库索引刷新任务排队中...",
+    })
+    _persist_ssl_state()
+    _start_worker(background_ssl_index, req)
+    return {"message": "无监督图库索引刷新已启动。"}
+
+
+@app.get("/api/ssl/status")
+def get_ssl_status():
+    indexed_count = len(ssl_index.get("records", [])) if ssl_index else 0
+    current_count = int(get_database_overview().get("image_count", 0))
+    metadata = {}
+    if ssl_bundle:
+        metadata = {
+            "trained_at": ssl_bundle.get("trained_at"),
+            "trained_epochs": ssl_bundle.get("trained_epochs", 0),
+            "sample_count": ssl_bundle.get("sample_count", 0),
+            "taxon_count": ssl_bundle.get("taxon_count", 0),
+            "resolution": ssl_bundle.get("resolution", 224),
+            "method": ssl_bundle.get("method"),
+            "quality_summary": ssl_bundle.get("quality_summary", {}),
+        }
+    return {
+        **ssl_state,
+        "device": str(DEVICE),
+        "model_loaded": bool(ssl_model_loaded),
+        "index_loaded": ssl_index is not None,
+        "index_stale": bool(ssl_index is not None and indexed_count != current_count),
+        "indexed_count": indexed_count,
+        "current_image_count": current_count,
+        "observation_state_count": (
+            int(ssl_index.get("observation_state_count", 0)) if ssl_index else 0
+        ),
+        "checkpoint_available": Path(SSL_CHECKPOINT_PATH).is_file(),
+        "model_file": _model_file_info(SSL_MODEL_PATH),
+        "checkpoint_file": _model_file_info(SSL_CHECKPOINT_PATH),
+        "index_file": _model_file_info(SSL_INDEX_PATH),
+        "metadata": metadata,
+        "state_updated_at": (
+            datetime.fromtimestamp(SSL_STATE_PATH.stat().st_mtime).isoformat(
+                timespec="seconds"
+            )
+            if SSL_STATE_PATH.is_file() else None
+        ),
+    }
+
+
+@app.get("/api/ssl/catalog")
+def get_ssl_catalog():
+    if not ssl_index:
+        return []
+    return ssl_index.get("catalog", [])
+
+
+@app.get("/api/ssl/report/{tax_id}")
+def get_ssl_report(tax_id: int, max_parts: int = 8):
+    if ssl_state["is_running"]:
+        raise HTTPException(status_code=503, detail="无监督训练或索引任务正在运行。")
+    if not ssl_model_loaded or ssl_model is None:
+        raise HTTPException(status_code=409, detail="请先训练无监督共性编码器。")
+    if ssl_index is None:
+        raise HTTPException(status_code=409, detail="请先建立无监督图库索引。")
+    if not gpu_lock.acquire(blocking=False):
+        raise HTTPException(status_code=503, detail="GPU 正在执行其他任务。")
+    try:
+        return create_ssl_report(
+            ssl_model,
+            ssl_index,
+            tax_id,
+            DEVICE,
+            max_parts=min(max(int(max_parts), 3), 12),
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="无监督索引中不存在该类群。")
+    finally:
+        if ssl_model is not None:
+            ssl_model.eval().cpu()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        gpu_lock.release()
+
+
+def _encode_png(image):
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", optimize=True)
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+@app.get("/api/appearance/generate/{tax_id}")
+def generate_average_appearance(
+        tax_id: int,
+        variation_count: int = 3,
+        variation_scale: float = 0.30,
+):
+    if appearance_state["is_training"]:
+        raise HTTPException(status_code=409, detail="多模式生成器正在训练。")
+    if not appearance_model_loaded or appearance_model is None or not appearance_bundle:
+        raise HTTPException(status_code=409, detail="尚未训练多模式生成器。")
+    variation_count = min(max(int(variation_count), 0), 6)
+    variation_scale = min(max(float(variation_scale), 0.0), 1.0)
+    if not gpu_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="GPU 正在执行其他任务。")
+    try:
+        try:
+            catalog_row, mode_results = generate_appearances(
+                appearance_model,
+                appearance_bundle,
+                tax_id,
+                DEVICE,
+                variation_count=variation_count,
+                variation_scale=variation_scale,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="该类群不在当前多模式生成器中。") from exc
+        return {
+            "taxon": catalog_row,
+            "modes": [
+                {
+                    key: value
+                    for key, value in mode_result.items()
+                    if key != "images"
+                } | {
+                    "center_png_base64": _encode_png(mode_result["images"][0]),
+                    "variation_png_base64": [
+                        _encode_png(image) for image in mode_result["images"][1:]
+                    ],
+                }
+                for mode_result in mode_results
+            ],
+            "variation_scale": variation_scale,
+            "scope": (
+                "每张中心图对应当前深度表型模型发现的一个图库数据模式。"
+                "它是合成的表型摘要，不是实际标本、模式标本或分类学诊断。"
+            ),
+        }
+    finally:
+        gpu_lock.release()
+
+
+@app.get("/api/appearance/generate-species")
+def generate_species_average_appearance(
+        species: str,
+        variation_count: int = 3,
+        variation_scale: float = 0.30,
+):
+    if appearance_state["is_training"]:
+        raise HTTPException(status_code=409, detail="多模式生成器正在训练。")
+    if not appearance_model_loaded or appearance_model is None or not appearance_bundle:
+        raise HTTPException(status_code=409, detail="尚未训练多模式生成器。")
+    variation_count = min(max(int(variation_count), 0), 6)
+    variation_scale = min(max(float(variation_scale), 0.0), 1.0)
+    if not gpu_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="GPU 正在执行其他任务。")
+    try:
+        try:
+            species_row, variants = generate_species_appearances(
+                appearance_model,
+                appearance_bundle,
+                species,
+                DEVICE,
+                variation_count=variation_count,
+                variation_scale=variation_scale,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="该物种不在当前多模式生成器中。") from exc
+        return {
+            "species": species_row,
+            "variants": [
+                {
+                    "taxon": variant["taxon"],
+                    "modes": [
+                        {
+                            key: value
+                            for key, value in mode_result.items()
+                            if key != "images"
+                        } | {
+                            "center_png_base64": _encode_png(
+                                mode_result["images"][0]
+                            ),
+                            "variation_png_base64": [
+                                _encode_png(image)
+                                for image in mode_result["images"][1:]
+                            ],
+                        }
+                        for mode_result in variant["modes"]
+                    ],
+                }
+                for variant in variants
+            ],
+            "variation_scale": variation_scale,
+            "scope": (
+                "物种级接口保留每个变种及其模式，不再把不同变种平均成一张图。"
+            ),
+        }
+    finally:
+        gpu_lock.release()
 
 
 def _model_file_info(path):
@@ -348,6 +1330,27 @@ def get_overview():
         ),
     }
     overview["training"] = dict(training_state)
+    overview["appearance"] = {
+        **dict(appearance_state),
+        "model_loaded": bool(appearance_model_loaded),
+        "model": _model_file_info(APPEARANCE_MODEL_PATH),
+        "checkpoint": _model_file_info(APPEARANCE_CHECKPOINT_PATH),
+        "taxon_count": (
+            len(appearance_bundle.get("catalog", [])) if appearance_bundle else 0
+        ),
+    }
+    overview["unsupervised_phenotype"] = {
+        **dict(ssl_state),
+        "model_loaded": bool(ssl_model_loaded),
+        "index_loaded": ssl_index is not None,
+        "indexed_count": len(ssl_index.get("records", [])) if ssl_index else 0,
+        "observation_state_count": (
+            int(ssl_index.get("observation_state_count", 0)) if ssl_index else 0
+        ),
+        "model": _model_file_info(SSL_MODEL_PATH),
+        "checkpoint": _model_file_info(SSL_CHECKPOINT_PATH),
+        "index": _model_file_info(SSL_INDEX_PATH),
+    }
     overview["maintenance"] = dict(maintenance_state)
     overview["segmentation"] = {
         **dict(segmentation_state),
@@ -366,7 +1369,7 @@ def get_overview():
 def stop_training():
     if training_state["is_training"]:
         training_state["is_training"] = False
-        return {"message": "已发送安全中断信号 (Graceful Stop)。等待当前 Epoch 结束。"}
+        return {"message": "已发送停止信号，当前训练轮次结束后保存断点。"}
     return {"message": "无运行中的训练任务。"}
 
 
@@ -380,8 +1383,13 @@ async def predict_phenotype(
         segmentation_mode: str = Form("adaptive"),
         segmentation_sensitivity: int = Form(70),
 ):
-    if training_state["is_training"] or segmentation_state["is_running"]:
-        raise HTTPException(status_code=503, detail="GPU 独占中，系统正在重构流形空间。")
+    if (
+        training_state["is_training"]
+        or appearance_state["is_training"]
+        or ssl_state["is_running"]
+        or segmentation_state["is_running"]
+    ):
+        raise HTTPException(status_code=503, detail="GPU正在执行后台任务，请稍后再试。")
     require_trained_model()
     require_segmentation_models()
 
@@ -390,7 +1398,7 @@ async def predict_phenotype(
     segmentation_sensitivity = min(max(segmentation_sensitivity, 0), 100)
 
     image_bytes = await file.read()
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    img = _open_rgb_with_exif(image_bytes)
 
     segmented = remove_background(img, segmentation_mode, segmentation_sensitivity)
 
@@ -405,33 +1413,72 @@ async def predict_phenotype(
 
     with gpu_lock:
         with torch.no_grad():
-            feat = model(tensor_in, fg_mask=foreground_mask).cpu()
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=(DEVICE.type == "cuda")):
+                feat_vec = model(tensor_in, fg_mask=foreground_mask).float().cpu().numpy()[0]
 
-    rows = get_all_cluster_prototypes()
+    expected_bytes = EMBEDDING_DIM * 4
+    rows = [r for r in get_all_cluster_prototypes() if r[4] and len(r[4]) == expected_bytes]
     if not rows:
-        raise HTTPException(status_code=404, detail="知识库拓扑为空。")
+        raise HTTPException(
+            status_code=404,
+            detail="数据库中尚无与当前双路模型匹配的类群原型，请先完成模型训练或重建多原型。",
+        )
+
+    proto_mat = np.stack([np.frombuffer(r[4], dtype=np.float32).copy() for r in rows])
+    reranked = score_with_component_reranking(feat_vec, proto_mat)
 
     best_by_taxon = {}
-    for tax_id, species, variant, cluster_index, blob, sample_count in rows:
-        proto = torch.from_numpy(np.frombuffer(blob, dtype=np.float32).copy()).unsqueeze(0)
-        sim = F.cosine_similarity(feat, proto).item()
+    for idx_r, (tax_id, species, variant, cluster_index, _, _) in enumerate(rows):
+        score_final = float(reranked["final_scores"][idx_r])
         previous = best_by_taxon.get(tax_id)
-        if previous is None or sim > previous["confidence"]:
+        if previous is None or score_final > previous["confidence"]:
             best_by_taxon[tax_id] = {
+                "tax_id": int(tax_id),
                 "label": f"{species} - {variant}",
-                "confidence": float(sim),
+                "confidence": score_final,
+                "base_cosine": float(reranked["base_scores"][idx_r]),
+                "gestalt_cosine": float(reranked["gestalt_scores"][idx_r]),
+                "micro_cosine": float(reranked["micro_scores"][idx_r]),
+                "outer_cosine": float(reranked["outer_scores"][idx_r]),
+                "veto_penalty": float(reranked["veto_penalties"][idx_r]),
                 "prototype": int(cluster_index) + 1,
             }
 
     sim_list = list(best_by_taxon.values())
     sim_list.sort(key=lambda x: x["confidence"], reverse=True)
-    top_similarity = sim_list[0]["confidence"]
+    top_item = sim_list[0]
+    top_similarity = top_item["confidence"]
+
+    best_gestalt = max(sim_list, key=lambda x: x["gestalt_cosine"])
+    best_micro = max(sim_list, key=lambda x: x["micro_cosine"])
+    g_gap = best_gestalt["gestalt_cosine"] - top_item["gestalt_cosine"]
+    m_gap = best_micro["micro_cosine"] - top_item["micro_cosine"]
+    gm_spread = abs(top_item["gestalt_cosine"] - top_item["micro_cosine"])
+    component_conflict = False
+    component_conflict_note = ""
+    if (best_gestalt["tax_id"] != top_item["tax_id"] and g_gap > 0.03) or (
+        best_micro["tax_id"] != top_item["tax_id"] and m_gap > 0.03
+    ):
+        component_conflict = True
+        component_conflict_note = (
+            f"分项特征存在分化：整体株型最接近{best_gestalt['label']}，"
+            f"叶缘与窗纹细节最接近{best_micro['label']}，建议结合栽培状态与叶尖细部人工复核。"
+        )
+    elif gm_spread > 0.14:
+        component_conflict = True
+        component_conflict_note = (
+            f"分项得分落差较大（整体株型{top_item['gestalt_cosine']:.3f}，"
+            f"叶缘与窗纹{top_item['micro_cosine']:.3f}），可能受徒长、控水包拢或局部遮挡影响。"
+        )
+
     return {
         "predictions": sim_list[:5],
         "segmented_image_base64": img_b64,
         "is_unknown": bool(top_similarity < rejection_threshold),
         "top_similarity": float(top_similarity),
         "rejection_threshold": float(rejection_threshold),
+        "component_conflict": bool(component_conflict),
+        "component_conflict_note": component_conflict_note,
     }
 
 
@@ -446,7 +1493,12 @@ async def upload_image(
         segmentation_sensitivity: int = Form(70),
         file: UploadFile = File(...)
 ):
-    if training_state["is_training"] or segmentation_state["is_running"]:
+    if (
+        training_state["is_training"]
+        or appearance_state["is_training"]
+        or ssl_state["is_running"]
+        or segmentation_state["is_running"]
+    ):
         raise HTTPException(status_code=409, detail="训练或重分割任务正在运行。")
     require_segmentation_models()
     if segmentation_mode not in segmentation_engine.MODES:
@@ -455,8 +1507,8 @@ async def upload_image(
     tax_id, is_new = insert_taxonomy(species, variant)
 
     image_bytes = await file.read()
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    img.thumbnail((512, 512))
+    img = _open_rgb_with_exif(image_bytes)
+    img.thumbnail((768, 768))
 
     image_token = uuid.uuid4().hex[:12]
     op = os.path.join(IMG_DIR, f"{tax_id}_{image_token}_orig.jpg")
@@ -469,6 +1521,15 @@ async def upload_image(
     segmented.save(sp)
 
     insert_image_record(tax_id, op, sp)
+    _record_operation(
+        "import_images",
+        tax_id=tax_id,
+        species=species,
+        variant=variant,
+        item_count=1,
+        details=f"分割模式：{segmentation_mode}，灵敏度：{segmentation_sensitivity}",
+        merge_window_seconds=300,
+    )
     return {
         "message": "入库成功",
         "tax_id": tax_id,
@@ -483,15 +1544,20 @@ async def preview_segmentation(
         segmentation_mode: str = Form("adaptive"),
         segmentation_sensitivity: int = Form(70),
 ):
-    if training_state["is_training"] or segmentation_state["is_running"]:
+    if (
+        training_state["is_training"]
+        or appearance_state["is_training"]
+        or ssl_state["is_running"]
+        or segmentation_state["is_running"]
+    ):
         raise HTTPException(status_code=409, detail="训练或重分割任务正在运行。")
     require_segmentation_models()
     if segmentation_mode not in segmentation_engine.MODES:
         raise HTTPException(status_code=422, detail="未知分割模式。")
 
     image_bytes = await file.read()
-    image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    image.thumbnail((512, 512))
+    image = _open_rgb_with_exif(image_bytes)
+    image.thumbnail((768, 768))
     segmented, metrics = remove_background(
         image,
         segmentation_mode,
@@ -509,45 +1575,89 @@ async def preview_segmentation(
 
 @app.get("/api/taxonomy/records")
 def list_records():
-    records = get_taxonomy_records()
-    prototype_tax_ids = {row[0] for row in get_all_cluster_prototypes()}
-    results = []
-    for r in records:
-        count = get_image_count_by_tax(r[0])
-        results.append({
-            "id": r[0], "species": r[1], "variant": r[2],
-            "image_count": count,
-            "has_prototype": r[0] in prototype_tax_ids,
-        })
-    return results
+    return [
+        {
+            "id": row[0],
+            "species": row[1],
+            "variant": row[2],
+            "image_count": row[3],
+            "has_prototype": bool(row[4]),
+        }
+        for row in get_taxonomy_records_with_counts()
+    ]
+
+
+@app.get("/api/taxonomy/operations/recent")
+def list_recent_operations(limit: int = 20):
+    action_labels = {
+        "import_images": "导入图片",
+        "resegment_image": "单图重分割",
+        "delete_image": "删除图片",
+        "delete_taxon": "删除类群",
+        "bulk_resegment": "批量重分割",
+        "restore_segments": "恢复分割备份",
+    }
+    return [
+        {
+            "id": row[0],
+            "created_at": row[1],
+            "action": row[2],
+            "action_label": action_labels.get(row[2], row[2]),
+            "tax_id": row[3],
+            "species": row[4],
+            "variant": row[5],
+            "image_id": row[6],
+            "item_count": row[7],
+            "details": row[8],
+        }
+        for row in get_recent_operations(limit)
+    ]
 
 
 @app.get("/api/taxonomy/{tax_id}/images")
-def list_taxonomy_images(tax_id: int, sensitivity: int = 70):
+def list_taxonomy_images(
+        tax_id: int,
+        sensitivity: int = 70,
+        page: int = 1,
+        page_size: int = 8,
+):
     sensitivity = min(max(sensitivity, 0), 100)
+    records, total, page, total_pages = get_image_records_page(
+        tax_id, page, page_size
+    )
     results = []
-    for image_id, record_tax_id, orig_path, seg_path in get_image_records_by_tax(tax_id):
+    for image_id, record_tax_id, orig_path, seg_path in records:
         if not os.path.exists(orig_path) or not os.path.exists(seg_path):
             continue
-        with Image.open(orig_path) as original, Image.open(seg_path) as segmented:
-            rgba = segmented.convert("RGBA")
-            metrics = segmentation_engine.analyze_alpha(
-                rgba.getchannel("A"), sensitivity
-            )
-            results.append({
-                "id": image_id,
-                "tax_id": record_tax_id,
-                "original_preview_base64": encode_preview(original),
-                "segmented_preview_base64": encode_preview(rgba, checker=True),
-                "metrics": metrics,
-            })
-    return results
+        original_mtime = Path(orig_path).stat().st_mtime_ns
+        segment_mtime = Path(seg_path).stat().st_mtime_ns
+        segmented_preview, metrics = _cached_segment_preview(
+            seg_path, segment_mtime, sensitivity
+        )
+        results.append({
+            "id": image_id,
+            "tax_id": record_tax_id,
+            "original_preview_base64": _cached_original_preview(
+                orig_path, original_mtime
+            ),
+            "segmented_preview_base64": segmented_preview,
+            "metrics": metrics,
+        })
+    return {
+        "items": results,
+        "total": total,
+        "page": page,
+        "page_size": min(max(page_size, 1), 48),
+        "total_pages": total_pages,
+    }
 
 
 @app.post("/api/taxonomy/images/{image_id}/resegment")
 def resegment_single_image(image_id: int, req: IndividualResegmentRequest):
     if (
         training_state["is_training"]
+        or appearance_state["is_training"]
+        or ssl_state["is_running"]
         or maintenance_state["is_running"]
         or segmentation_state["is_running"]
     ):
@@ -570,12 +1680,25 @@ def resegment_single_image(image_id: int, req: IndividualResegmentRequest):
         backup_path = backup_dir / f"{timestamp}_{image_id}_{Path(seg_path).name}"
         shutil.copy2(seg_path, backup_path)
 
-        image = Image.open(orig_path).convert("RGB")
+        image = _open_rgb_with_exif(orig_path)
         segmented, metrics = remove_background(
             image, req.mode, req.sensitivity, return_metrics=True
         )
         segmented.save(temporary_path, format="PNG")
         os.replace(temporary_path, seg_path)
+        _clear_preview_cache()
+        taxonomy = next(
+            (row for row in get_taxonomy_records() if row[0] == tax_id),
+            (tax_id, "", ""),
+        )
+        _record_operation(
+            "resegment_image",
+            tax_id=tax_id,
+            species=taxonomy[1],
+            variant=taxonomy[2],
+            image_id=image_id,
+            details=f"模式：{req.mode}，灵敏度：{req.sensitivity}",
+        )
         return {
             "message": "单图重分割完成。",
             "image_id": image_id,
@@ -594,6 +1717,8 @@ def resegment_single_image(image_id: int, req: IndividualResegmentRequest):
 def delete_single_image(image_id: int):
     if (
         training_state["is_training"]
+        or appearance_state["is_training"]
+        or ssl_state["is_running"]
         or maintenance_state["is_running"]
         or segmentation_state["is_running"]
     ):
@@ -615,6 +1740,19 @@ def delete_single_image(image_id: int):
     for path in (orig_path, seg_path):
         if os.path.exists(path):
             os.remove(path)
+    _clear_preview_cache()
+    taxonomy = next(
+        (row for row in get_taxonomy_records() if row[0] == tax_id),
+        (tax_id, "", ""),
+    )
+    _record_operation(
+        "delete_image",
+        tax_id=tax_id,
+        species=taxonomy[1],
+        variant=taxonomy[2],
+        image_id=image_id,
+        details="原图与分割图已归档",
+    )
     return {
         "message": "图像已从数据集删除并归档。",
         "remaining": get_image_count_by_tax(tax_id),
@@ -624,36 +1762,291 @@ def delete_single_image(image_id: int):
 
 @app.delete("/api/taxonomy/delete/{tax_id}")
 def delete_record(tax_id: int):
-    if training_state["is_training"] or segmentation_state["is_running"]:
+    if (
+        training_state["is_training"]
+        or appearance_state["is_training"]
+        or ssl_state["is_running"]
+        or segmentation_state["is_running"]
+    ):
         raise HTTPException(status_code=503, detail="计算引擎训练中，禁止回溯数据库。")
-    delete_taxonomy_cascade(tax_id)
+    deleted = delete_taxonomy_cascade(tax_id)
+    _clear_preview_cache()
+    if deleted["deleted"]:
+        _record_operation(
+            "delete_taxon",
+            tax_id=tax_id,
+            species=deleted["species"],
+            variant=deleted["variant"],
+            item_count=max(deleted["image_count"], 1),
+            details=f"同时删除 {deleted['image_count']} 张图片",
+        )
     return {"message": f"成功回溯清除类群节点 (ID: {tax_id}) 及其物理影像"}
 
 
-@app.get("/api/evolution/dendrogram")
-def plot_dendrogram():
-    rows = get_all_prototypes()
-    if len(rows) < 3:
-        raise HTTPException(status_code=400, detail="节点不足。")
-    labels = [f"{r[1].replace('Haworthia', '').strip()} - {r[2].strip()}" for r in rows]
-    feats = np.stack([np.frombuffer(r[3], dtype=np.float32) for r in rows])
-    sim_matrix = np.dot(feats, feats.T)
-    dist_matrix = np.clip(1.0 - sim_matrix, 0, 2)
-    dist_array = dist_matrix[np.triu_indices(len(dist_matrix), k=1)]
+_dendrogram_cache_lock = threading.Lock()
+DENDROGRAM_MACRO_CACHE_PATH = RUNTIME_DIR / "backbone_macro_prototypes.npz"
+_DENDROGRAM_CLADE_PALETTE = [
+    "#2b5c8f",
+    "#3d7a5a",
+    "#8c564b",
+    "#6a51a3",
+    "#9e6b24",
+    "#297873",
+    "#944663",
+    "#556b2f",
+]
 
-    Z = linkage(dist_array, method='average')
-    fig, ax = plt.subplots(figsize=(8, max(4.0, len(labels) * 0.25)))
-    dendrogram(Z, labels=labels, ax=ax, orientation='right', leaf_font_size=9)
+
+def _format_dendrogram_taxon_labels(rows) -> list[str]:
+    species_var_counts: dict[str, int] = defaultdict(int)
+    for r in rows:
+        sp_key = r[1].replace("Haworthia", "").strip().lower()
+        species_var_counts[sp_key] += 1
+
+    labels = []
+    for r in rows:
+        sp = r[1].replace("Haworthia", "").strip()
+        var = (r[2] or "").strip()
+        if not var or var.lower() == "default":
+            labels.append(f"H. {sp}")
+        elif var.lower() == sp.lower() and species_var_counts[sp.lower()] <= 1:
+            labels.append(f"H. {sp}")
+        else:
+            labels.append(f"H. {sp} var. {var}")
+    return labels
+
+
+def _load_macro_pair(item):
+    tax_id, orig_path, seg_path = item
+    target_path = seg_path if (seg_path and os.path.exists(seg_path)) else orig_path
+    if not target_path or not os.path.exists(target_path):
+        return None
+    try:
+        with Image.open(target_path) as raw_img:
+            img = ImageOps.exif_transpose(raw_img).convert("RGBA")
+        img_tensor, mask_tensor = val_transforms.apply_with_mask(img)
+        return int(tax_id), img_tensor, mask_tensor
+    except Exception:
+        return None
+
+
+def _get_backbone_macro_prototypes(rows) -> np.ndarray:
+    require_trained_model()
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        img_rows = conn.execute(
+            "SELECT tax_id, orig_path, seg_path FROM images ORDER BY id"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    if not img_rows:
+        raise HTTPException(status_code=400, detail="图库中没有可用于提取主干宏观特征的图像。")
+
+    model_stat = os.stat(MODEL_PATH) if os.path.exists(MODEL_PATH) else None
+    tax_ids_ordered = [int(r[0]) for r in rows]
+    cache_sig = (
+        f"v1_dino_b11_micro49|"
+        f"{model_stat.st_mtime_ns if model_stat else 0}|"
+        f"{model_stat.st_size if model_stat else 0}|"
+        f"{len(img_rows)}|"
+        f"{','.join(str(tid) for tid in tax_ids_ordered)}"
+    )
+
+    with _dendrogram_cache_lock:
+        if DENDROGRAM_MACRO_CACHE_PATH.is_file():
+            try:
+                with np.load(DENDROGRAM_MACRO_CACHE_PATH, allow_pickle=False) as cached:
+                    saved_sig = str(cached["sig"].item()) if "sig" in cached else ""
+                    if saved_sig == cache_sig:
+                        saved_ids = cached["tax_ids"].astype(np.int64).tolist()
+                        saved_vecs = cached["vectors"].astype(np.float32)
+                        vec_map = {tid: saved_vecs[idx] for idx, tid in enumerate(saved_ids)}
+                        if all(tid in vec_map for tid in tax_ids_ordered):
+                            return np.stack([vec_map[tid] for tid in tax_ids_ordered], axis=0)
+            except Exception:
+                pass
+
+    if training_state.get("is_training"):
+        raise HTTPException(
+            status_code=409,
+            detail="模型正在训练中，请待训练完成后再提取主干宏观特征树，或先切换其余两种度量空间查看。",
+        )
+
+    sums_by_tax: dict[int, np.ndarray] = {}
+    counts_by_tax: dict[int, int] = defaultdict(int)
+    batch_size = 48
+    use_amp = DEVICE.type == "cuda"
+
+    with gpu_lock:
+        model.eval()
+        with ThreadPoolExecutor(max_workers=4) as pool, torch.no_grad():
+            for start in range(0, len(img_rows), batch_size):
+                chunk = img_rows[start : start + batch_size]
+                loaded = [item for item in pool.map(_load_macro_pair, chunk) if item is not None]
+                if not loaded:
+                    continue
+                b_tids = [item[0] for item in loaded]
+                b_imgs = torch.stack([item[1] for item in loaded], dim=0).to(DEVICE, non_blocking=True)
+                b_masks = torch.stack([item[2] for item in loaded], dim=0).to(DEVICE, non_blocking=True)
+                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                    vecs = model.extract_backbone_macro_vector(b_imgs, fg_mask=b_masks)
+                vecs_np = vecs.float().cpu().numpy()
+                for tid, vec in zip(b_tids, vecs_np):
+                    if tid not in sums_by_tax:
+                        sums_by_tax[tid] = vec.astype(np.float64, copy=True)
+                    else:
+                        sums_by_tax[tid] += vec.astype(np.float64)
+                    counts_by_tax[tid] += 1
+
+    if not sums_by_tax:
+        raise HTTPException(status_code=400, detail="未能读取有效分割图像以构建主干宏观特征树。")
+
+    feat_dim = next(iter(sums_by_tax.values())).shape[0]
+    global_mean = np.mean(np.stack(list(sums_by_tax.values()), axis=0), axis=0)
+    global_mean = global_mean / max(float(np.linalg.norm(global_mean)), 1e-8)
+
+    ordered_vecs = []
+    for tid in tax_ids_ordered:
+        if tid in sums_by_tax and counts_by_tax[tid] > 0:
+            v = sums_by_tax[tid] / float(counts_by_tax[tid])
+            norm = float(np.linalg.norm(v))
+            v = (v / norm) if norm > 1e-8 else global_mean
+        else:
+            v = np.zeros(feat_dim, dtype=np.float64) + global_mean
+        ordered_vecs.append(v.astype(np.float32))
+    result_matrix = np.stack(ordered_vecs, axis=0)
+
+    with _dendrogram_cache_lock:
+        try:
+            DENDROGRAM_MACRO_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = DENDROGRAM_MACRO_CACHE_PATH.with_name(
+                f"backbone_macro_{os.getpid()}_{uuid.uuid4().hex}.tmp.npz"
+            )
+            np.savez(
+                tmp_path,
+                sig=np.array(cache_sig),
+                tax_ids=np.asarray(tax_ids_ordered, dtype=np.int64),
+                vectors=result_matrix,
+            )
+            os.replace(tmp_path, DENDROGRAM_MACRO_CACHE_PATH)
+        except OSError:
+            pass
+
+    return result_matrix
+
+
+def _compute_geodesic_distance_matrix(feats: np.ndarray, k_neighbors: int = 6) -> np.ndarray:
+    sim = np.clip(np.dot(feats, feats.T), -1.0, 1.0).astype(np.float64)
+    # 单位超球面上的内蕴黎曼弧长（归一化到[0, 1]），严格满足三角不等式，避免(1-cos)平方项破坏测地累加可加性
+    base_dist = np.arccos(sim) / np.pi
+    np.fill_diagonal(base_dist, 0.0)
+    n = len(base_dist)
+    k = min(max(2, int(k_neighbors)), n - 1)
+
+    adj = np.zeros((n, n), dtype=np.float64)
+    for i in range(n):
+        nbrs = np.argsort(base_dist[i])[1 : k + 1]
+        for j in nbrs:
+            w = max(float(base_dist[i, j]), 1e-6)
+            if adj[i, j] == 0.0 or w < adj[i, j]:
+                adj[i, j] = w
+                adj[j, i] = w
+
+    mst_input = base_dist.copy()
+    mst_input[mst_input <= 0.0] = 1e-6
+    np.fill_diagonal(mst_input, 0.0)
+    mst = minimum_spanning_tree(mst_input).toarray()
+    mst_edges = np.argwhere(mst > 0.0)
+    for u, v in mst_edges:
+        w = max(float(base_dist[u, v]), 1e-6)
+        if adj[u, v] == 0.0 or w < adj[u, v]:
+            adj[u, v] = w
+            adj[v, u] = w
+
+    geo = shortest_path(adj, method="D", directed=False, unweighted=False)
+    geo = 0.5 * (geo + geo.T)
+    np.fill_diagonal(geo, 0.0)
+    return geo
+
+
+@app.get("/api/evolution/dendrogram")
+def plot_dendrogram(metric: Literal["backbone", "geodesic", "projector"] = "backbone"):
+    rows = [r for r in get_all_prototypes() if r[3] and len(r[3]) == EMBEDDING_DIM * 4]
+    if len(rows) <= 2:
+        raise HTTPException(status_code=400, detail="已构建原型的类群不足3个，暂无法绘制层次聚类树。")
+
+    labels = _format_dendrogram_taxon_labels(rows)
+    proj_feats = np.stack([np.frombuffer(r[3], dtype=np.float32) for r in rows], axis=0)
+    proj_norms = np.linalg.norm(proj_feats, axis=1, keepdims=True).clip(min=1e-8)
+    proj_feats = proj_feats / proj_norms
+
+    if metric == "backbone":
+        macro_feats = _get_backbone_macro_prototypes(rows)
+        sim_matrix = np.clip(np.dot(macro_feats, macro_feats.T), -1.0, 1.0)
+        dist_matrix = np.clip(1.0 - sim_matrix, 0.0, 2.0).astype(np.float64)
+        np.fill_diagonal(dist_matrix, 0.0)
+        xlabel = "主干宏观特征余弦距离（1 - cos）"
+    elif metric == "geodesic":
+        dist_matrix = _compute_geodesic_distance_matrix(proj_feats, k_neighbors=6)
+        xlabel = "流形局部近邻测地距离（k=6最短过渡链）"
+    else:
+        sim_matrix = np.clip(np.dot(proj_feats, proj_feats.T), -1.0, 1.0)
+        dist_matrix = np.clip(1.0 - sim_matrix, 0.0, 2.0).astype(np.float64)
+        np.fill_diagonal(dist_matrix, 0.0)
+        xlabel = "192维判别投影余弦距离（1 - cos）"
+
+    dist_array = dist_matrix[np.triu_indices(len(dist_matrix), k=1)]
+    Z = linkage(dist_array, method="average", optimal_ordering=True)
+    max_height = float(np.max(Z[:, 2])) if len(Z) else 1.0
+    color_threshold = 0.60 * max_height
+
+    fig_height = max(5.0, len(labels) * 0.24)
+    fig, ax = plt.subplots(figsize=(10.2, fig_height))
+    set_link_color_palette(_DENDROGRAM_CLADE_PALETTE)
+    try:
+        dendrogram(
+            Z,
+            labels=labels,
+            ax=ax,
+            orientation="right",
+            leaf_font_size=8.8,
+            color_threshold=color_threshold,
+            above_threshold_color="#7f8c8d",
+        )
+    finally:
+        set_link_color_palette(None)
+
+    ax.set_xlabel(xlabel, fontsize=9.5, color="#334155", labelpad=8)
+    ax.tick_params(axis="x", labelsize=8.5, colors="#475569")
+    ax.tick_params(axis="y", labelsize=8.8, colors="#1e293b")
+    ax.spines["bottom"].set_color("#cbd5e1")
+    ax.margins(y=0.006)
+
+
+
+
+
+
+
+
+
+
+
     ax.spines['top'].set_visible(False)
     ax.spines['right'].set_visible(False)
-    ax.spines['bottom'].set_visible(False)
+    ax.spines['left'].set_visible(False)
     ax.grid(axis='x', linestyle='--', alpha=0.4)
 
     buf = io.BytesIO()
     plt.savefig(buf, format='png', bbox_inches='tight', dpi=150)
     plt.close(fig)
     buf.seek(0)
-    return Response(content=buf.getvalue(), media_type="image/png")
+    return Response(
+        content=buf.getvalue(),
+        media_type="image/png",
+        headers={"X-Dendrogram-Metric": metric},
+    )
 
 
 def _visual_evidence_metrics(orig_path, seg_path, sensitivity=70):
@@ -684,7 +2077,7 @@ def _visual_evidence_metrics(orig_path, seg_path, sensitivity=70):
         center_offset = 1.0
 
     with Image.open(orig_path) as original:
-        rgb = np.asarray(original.convert("RGB"), dtype=np.float32) / 255.0
+        rgb = np.asarray(ImageOps.exif_transpose(original).convert("RGB"), dtype=np.float32) / 255.0
     if rgb.shape[:2] != alpha.shape:
         rgb_image = Image.fromarray(np.clip(rgb * 255.0, 0, 255).astype(np.uint8), mode="RGB")
         rgb = np.asarray(rgb_image.resize((width, height), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
@@ -702,14 +2095,17 @@ def _visual_evidence_metrics(orig_path, seg_path, sensitivity=70):
         "masked_brightness": brightness,
         "masked_saturation": saturation,
     })
+    metrics.update(measure_display_metrics(orig_path, seg_path))
     return metrics
 
 
-def _preview_pair(orig_path, seg_path):
-    with Image.open(orig_path) as original:
-        original_preview = encode_preview(original.convert("RGB"), size=240)
-    with Image.open(seg_path) as segmented:
-        segmented_preview = encode_preview(segmented.convert("RGBA"), checker=True, size=240)
+def _preview_pair(orig_path, seg_path, sensitivity=70):
+    original_preview = _cached_original_preview(
+        orig_path, os.stat(orig_path).st_mtime_ns
+    )
+    segmented_preview, _ = _cached_segment_preview(
+        seg_path, os.stat(seg_path).st_mtime_ns, sensitivity
+    )
     return original_preview, segmented_preview
 
 
@@ -723,18 +2119,123 @@ def _extract_record_features(records):
                 alpha = segmented.getchannel("A").copy()
             else:
                 alpha = Image.new("L", segmented.size, 255)
-            tensor, mask = val_transforms.apply_with_mask(original.convert("RGB"), alpha)
+            tensor, mask = val_transforms.apply_with_mask(
+                ImageOps.exif_transpose(original).convert("RGB"), alpha
+            )
         tensors.append(tensor)
         masks.append(mask)
 
     if not tensors:
-        return torch.empty((0, 128))
+        return torch.empty((0, EMBEDDING_DIM))
     images = torch.stack(tensors).to(DEVICE)
     foreground = torch.stack(masks).to(DEVICE)
     model.eval()
     with torch.no_grad():
         features = model(images, fg_mask=foreground).cpu()
     return features
+
+
+def _typical_feature_cache_key(tax_id, records):
+    model_path = Path(MODEL_PATH)
+    model_signature = (
+        model_path.stat().st_mtime_ns,
+        model_path.stat().st_size,
+    ) if model_path.exists() else (0, 0)
+    image_signature = tuple(
+        (
+            int(image_id),
+            str(orig_path),
+            os.stat(orig_path).st_mtime_ns,
+            os.stat(orig_path).st_size,
+            str(seg_path),
+            os.stat(seg_path).st_mtime_ns,
+            os.stat(seg_path).st_size,
+        )
+        for image_id, _, orig_path, seg_path in records
+    )
+    return int(tax_id), model_signature, image_signature
+
+
+def _cached_record_features(tax_id, records):
+    key = _typical_feature_cache_key(tax_id, records)
+    with typical_feature_cache_lock:
+        cached = typical_feature_cache.get(key)
+        if cached is not None:
+            typical_feature_cache.move_to_end(key)
+            return cached, True
+
+    features = _extract_record_features(records)
+    with typical_feature_cache_lock:
+        typical_feature_cache[key] = features
+        typical_feature_cache.move_to_end(key)
+        while len(typical_feature_cache) > TYPICAL_FEATURE_CACHE_LIMIT:
+            typical_feature_cache.popitem(last=False)
+    return features, False
+
+
+def _build_appearance_mode_manifest(state_bus=None, progress_callback=None):
+    """Build deterministic image-to-mode assignments from the phenotype model."""
+    require_trained_model()
+    taxonomy_rows = get_taxonomy_records()
+    usable_taxa = []
+    for tax_id, species, variant in taxonomy_rows:
+        records = [
+            row for row in get_image_records_by_tax(tax_id)
+            if os.path.exists(row[2]) and os.path.exists(row[3])
+        ]
+        if records:
+            usable_taxa.append((tax_id, species, variant, records))
+    if not usable_taxa:
+        raise ValueError("图库中没有可用于多模式生成器的图片。")
+
+    manifest = {
+        "phenotype_dim": EMBEDDING_DIM,
+        "source": "current_metric_model_taxon_modes",
+        "modes": [],
+        "image_modes": {},
+    }
+    mode_index = 0
+    for taxon_index, (tax_id, species, variant, records) in enumerate(
+        usable_taxa, 1
+    ):
+        if state_bus is not None:
+            state_bus.update({
+                "message": (
+                    "正在提取表型并发现变种模式："
+                    f"{taxon_index} / {len(usable_taxa)} · "
+                    f"{species} {variant}"
+                ),
+                "mode_preparation_current": taxon_index,
+                "mode_preparation_total": len(usable_taxa),
+            })
+        if progress_callback is not None:
+            progress_callback()
+        features, _ = _cached_record_features(tax_id, records)
+        normalized = F.normalize(features, p=2, dim=1).numpy()
+        discovery = discover_typical_modes(normalized)
+        for mode in discovery["modes"]:
+            member_indices = mode["member_indices"]
+            member_features = normalized[member_indices]
+            center = member_features.mean(axis=0)
+            center /= max(float(np.linalg.norm(center)), 1e-8)
+            manifest["modes"].append({
+                "mode_index": mode_index,
+                "tax_id": int(tax_id),
+                "mode": int(mode["mode"]),
+                "sample_count": int(mode["assigned_image_count"]),
+                "support_fraction": float(mode["support_fraction"]),
+                "cohesion_mean": float(mode["cohesion_mean"]),
+                "phenotype_center": center.astype(float).tolist(),
+            })
+            for member_index in member_indices:
+                image_id = int(records[int(member_index)][0])
+                manifest["image_modes"][str(image_id)] = mode_index
+            mode_index += 1
+    if state_bus is not None:
+        state_bus["mode_count"] = len(manifest["modes"])
+    if progress_callback is not None:
+        progress_callback()
+    return manifest
 
 
 def _taxon_lookup():
@@ -748,10 +2249,16 @@ def _taxon_lookup():
     }
 
 
+@app.get("/api/typical-appearance/{tax_id}")
 @app.get("/api/evidence/report/{tax_id}")
-def evidence_report(tax_id: int, sensitivity: int = 70):
-    """Return evidence-based visual traits and real multi-prototype examples."""
-    if training_state["is_training"] or segmentation_state["is_running"]:
+def typical_appearance_report(tax_id: int, sensitivity: int = 70):
+    """Discover deep embedding modes and return real representative images."""
+    if (
+        training_state["is_training"]
+        or appearance_state["is_training"]
+        or ssl_state["is_running"]
+        or segmentation_state["is_running"]
+    ):
         raise HTTPException(status_code=503, detail="训练或重分割正在占用计算资源。")
     require_trained_model()
     taxon = _taxon_lookup().get(tax_id)
@@ -772,37 +2279,45 @@ def evidence_report(tax_id: int, sensitivity: int = 70):
             "seg_path": seg_path,
             "metrics": metrics,
         })
+    scored_metrics = score_display_suitability(
+        [row["metrics"] for row in visual_rows]
+    )
+    for row, metrics in zip(visual_rows, scored_metrics):
+        row["metrics"] = metrics
 
     if not gpu_lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="GPU 正在执行其他任务。")
     try:
-        features = _extract_record_features(records)
-        cluster_rows = [row for row in get_all_cluster_prototypes() if row[0] == tax_id]
-        if not cluster_rows:
-            cluster_rows = [row for row in get_all_prototypes() if row[0] == tax_id]
-        cluster_rows = sorted(cluster_rows, key=lambda row: row[3] if len(row) > 4 else 0)
-        if cluster_rows and len(features):
-            prototypes = torch.stack([
-                torch.from_numpy(np.frombuffer(row[4] if len(row) > 5 else row[3], dtype=np.float32).copy())
-                for row in cluster_rows
-            ])
-            similarities = features @ prototypes.T
-            best_cluster = similarities.argmax(dim=1).numpy()
-            best_similarity = similarities.max(dim=1).values.numpy()
-        else:
-            similarities = None
-            best_cluster = np.zeros(len(records), dtype=np.int64)
-            best_similarity = np.zeros(len(records), dtype=np.float32)
-
-        for index, row in enumerate(visual_rows):
-            row["best_prototype"] = int(best_cluster[index]) + 1
-            row["model_similarity"] = float(best_similarity[index])
+        features, feature_cache_hit = _cached_record_features(tax_id, records)
     finally:
         gpu_lock.release()
+
+    discovery = discover_typical_modes(
+        F.normalize(features, p=2, dim=1).numpy(),
+        [row["metrics"].get("quality_score", 0.0) for row in visual_rows],
+        [
+            row["metrics"].get("display_suitability_score", 0.0)
+            for row in visual_rows
+        ],
+        [
+            row["metrics"].get("display_candidate_eligible", False)
+            for row in visual_rows
+        ],
+    )
+
+    mode_by_member = {}
+    for mode in discovery["modes"]:
+        for member_index, similarity in zip(
+            mode["member_indices"], mode["member_similarities"]
+        ):
+            mode_by_member[member_index] = (mode["mode"], similarity)
+    for index, row in enumerate(visual_rows):
+        row["best_prototype"], row["model_similarity"] = mode_by_member[index]
 
     numeric_keys = [
         "foreground_ratio", "bbox_area_ratio", "bbox_aspect_ratio", "center_offset",
         "masked_brightness", "masked_saturation", "quality_score", "translucent_fraction",
+        "display_suitability_score", "sharpness_score",
     ]
     aggregate = {
         key: {
@@ -842,70 +2357,142 @@ def evidence_report(tax_id: int, sensitivity: int = 70):
     ]
 
     board = []
-    if cluster_rows:
-        for cluster_index, cluster in enumerate(cluster_rows):
-            candidates = [i for i, assignment in enumerate(best_cluster) if assignment == cluster_index]
-            if not candidates and len(visual_rows):
-                candidates = [int(np.argmax(similarities[:, cluster_index].numpy()))] if similarities is not None else [0]
-            if not candidates:
-                continue
-            representative = max(candidates, key=lambda i: visual_rows[i]["model_similarity"])
-            source = visual_rows[representative]
-            original_preview, segmented_preview = _preview_pair(source["orig_path"], source["seg_path"])
-            board.append({
-                "prototype": cluster_index + 1,
-                "stored_sample_count": int(cluster[5]) if len(cluster) > 5 else 0,
-                "assigned_image_count": len(candidates),
-                "similarity": source["model_similarity"],
-                "image_id": source["image_id"],
-                "original_preview_base64": original_preview,
-                "segmented_preview_base64": segmented_preview,
-                "status": "model_prototype",
-            })
-    else:
-        # A newly imported taxon may not have a prototype until the next training run.
-        # Still provide real representative images without pretending they are model clusters.
-        fallback_sources = sorted(
-            visual_rows,
-            key=lambda row: row["metrics"].get("quality_score", 0.0),
-            reverse=True,
-        )[:3]
-        for source in fallback_sources:
-            original_preview, segmented_preview = _preview_pair(source["orig_path"], source["seg_path"])
-            board.append({
-                "prototype": None,
-                "stored_sample_count": 0,
-                "assigned_image_count": 1,
-                "similarity": None,
-                "image_id": source["image_id"],
-                "original_preview_base64": original_preview,
-                "segmented_preview_base64": segmented_preview,
-                "status": "real_representative_no_model_prototype",
-            })
-
     evidence_images = []
-    for source in sorted(visual_rows, key=lambda row: row["model_similarity"], reverse=True)[:6]:
-        original_preview, segmented_preview = _preview_pair(source["orig_path"], source["seg_path"])
-        evidence_images.append({
+    for mode in discovery["modes"]:
+        source = visual_rows[mode["representative_index"]]
+        original_preview, segmented_preview = _preview_pair(
+            source["orig_path"], source["seg_path"], sensitivity
+        )
+        standardized_preview = encode_preview(
+            standardized_specimen_image(source["orig_path"], source["seg_path"]),
+            size=280,
+        )
+        silhouette_preview, silhouette_stats = silhouette_probability_image(
+            [visual_rows[index]["seg_path"] for index in mode["member_indices"]],
+            size=280,
+        )
+        mode_member_rows = [
+            {**visual_rows[m_idx], "similarity": float(m_sim)}
+            for m_idx, m_sim in zip(mode["member_indices"], mode["member_similarities"])
+        ]
+        rep_local_idx = (
+            mode["member_indices"].index(mode["representative_index"])
+            if mode["representative_index"] in mode["member_indices"]
+            else 0
+        )
+        syn_result = synthesize_mode_typical_appearance(
+            mode_member_rows,
+            representative_local_index=rep_local_idx,
+            size=300,
+        )
+        support_images = []
+        for support_index in mode.get("support_indices", []):
+            support = visual_rows[support_index]
+            support_images.append({
+                "image_id": support["image_id"],
+                "similarity": support["model_similarity"],
+                "display_suitability_score": support["metrics"].get(
+                    "display_suitability_score", 0.0
+                ),
+                "standardized_preview_base64": encode_preview(
+                    standardized_specimen_image(
+                        support["orig_path"], support["seg_path"]
+                    ),
+                    size=220,
+                ),
+            })
+        board.append({
+            "prototype": mode["mode"],
+            "assigned_image_count": mode["assigned_image_count"],
+            "support_fraction": mode["support_fraction"],
+            "cohesion_mean": mode["cohesion_mean"],
+            "cohesion_p10": mode["cohesion_p10"],
+            "dispersion": mode["dispersion"],
+            "quality_score": mode["quality_score"],
+            "similarity": mode["representative_similarity"],
+            "representative_score": mode.get("representative_score", 0.0),
+            "display_suitability_score": mode.get(
+                "representative_display_score", 0.0
+            ),
+            "display_candidate_eligible": mode.get(
+                "representative_eligible", False
+            ),
+            "eligible_image_count": mode.get("eligible_image_count", 0),
+            "display_flags": source["metrics"].get("display_flags", []),
             "image_id": source["image_id"],
-            "best_prototype": source["best_prototype"],
-            "similarity": source["model_similarity"],
-            "metrics": source["metrics"],
             "original_preview_base64": original_preview,
             "segmented_preview_base64": segmented_preview,
+            "standardized_preview_base64": standardized_preview,
+            "synthesized_preview_base64": _encode_png(syn_result["synthesized_preview"]),
+            "synthesized_rgba_png_base64": _encode_png(syn_result["synthesized_rgba"]),
+            "sdf_contour_preview_base64": _encode_png(syn_result["sdf_contour_image"]),
+            "naive_average_preview_base64": _encode_png(syn_result["naive_average_preview"]),
+            "synthesis_stats": syn_result["synthesis_stats"],
+            "silhouette_preview_base64": encode_preview(
+                silhouette_preview, size=280
+            ),
+            "silhouette_stats": silhouette_stats,
+            "support_images": support_images,
+            "status": "standardized_multimodal_atlas",
         })
+        for evidence_index in mode["evidence_indices"]:
+            evidence = visual_rows[evidence_index]
+            evidence_original, evidence_segmented = _preview_pair(
+                evidence["orig_path"], evidence["seg_path"], sensitivity
+            )
+            evidence_images.append({
+                "image_id": evidence["image_id"],
+                "best_prototype": mode["mode"],
+                "similarity": evidence["model_similarity"],
+                "metrics": evidence["metrics"],
+                "original_preview_base64": evidence_original,
+                "segmented_preview_base64": evidence_segmented,
+                "standardized_preview_base64": encode_preview(
+                    standardized_specimen_image(
+                        evidence["orig_path"], evidence["seg_path"]
+                    ),
+                    size=220,
+                ),
+            })
 
     return {
         "taxon": taxon,
         "image_count": len(visual_rows),
-        "interpretation_scope": "这些文字是图像和分割掩膜的可观测证据，不是植物学定论。",
-        "prototype_status": "available" if cluster_rows else "not_available",
+        "method": "standardized_multimodal_phenotype_atlas",
+        "atlas_scope": (
+            "图谱先按深度表型发现 1–3 个数据模式，再在每个模式内按完整度、"
+            "居中程度、清晰度与分割可靠性筛选真实代表图。平均轮廓表示图库中的"
+            "前景出现概率，不是生成植物，也不是分类学模式标本。"
+        ),
+        "interpretation_scope": (
+            "每个模式先提取群体有符号距离场中值轮廓与CIELAB共识肌色，再经多尺度相位锁定拉普拉斯金字塔合成典型样貌，"
+            "并并列展示真实代表株以供核查；合成图用于概括当前图库表型趋势，不作为分类学模式标本。"
+        ),
+        "prototype_status": "standardized_multimodal_atlas",
+        "atlas_version": 2,
+        "mode_count": discovery["selected_k"],
+        "mode_selection": {
+            "selected_k": discovery["selected_k"],
+            "silhouette": discovery["silhouette"],
+            "minimum_cluster_size": discovery["minimum_cluster_size"],
+            "candidate_scores": discovery["candidate_scores"],
+        },
+        "feature_cache_hit": feature_cache_hit,
+        "suspicious_count": int(suspicious_count),
+        "display_eligible_count": int(sum(
+            row["metrics"].get("display_candidate_eligible", False)
+            for row in visual_rows
+        )),
         "aggregate": aggregate,
         "observations": observations,
         "prototype_board": board,
         "evidence_images": evidence_images,
-        "mean_model_similarity": float(np.mean(best_similarity)) if len(best_similarity) else 0.0,
-        "model_similarity_p10": float(np.percentile(best_similarity, 10)) if len(best_similarity) else 0.0,
+        "mean_model_similarity": float(np.mean([
+            row["model_similarity"] for row in visual_rows
+        ])),
+        "model_similarity_p10": float(np.percentile([
+            row["model_similarity"] for row in visual_rows
+        ], 10)),
     }
 
 
@@ -963,9 +2550,13 @@ def _effect_magnitude(delta):
 
 
 def _normalized_prototypes(tax_id):
-    rows = [row for row in get_all_cluster_prototypes() if row[0] == tax_id]
+    expected_bytes = EMBEDDING_DIM * 4
+    rows = [
+        row for row in get_all_cluster_prototypes()
+        if row[0] == tax_id and row[4] and len(row[4]) == expected_bytes
+    ]
     if not rows:
-        return [], np.empty((0, 128), dtype=np.float32)
+        return [], np.empty((0, EMBEDDING_DIM), dtype=np.float32)
     rows = sorted(rows, key=lambda row: row[3])
     vectors = np.stack([
         np.frombuffer(row[4], dtype=np.float32).copy()
@@ -994,7 +2585,12 @@ def compare_taxa(tax_id_a: int, tax_id_b: int, sensitivity: int = 70):
     """Compare two taxa using current-gallery evidence and the current model."""
     if tax_id_a == tax_id_b:
         raise HTTPException(status_code=422, detail="请选择两个不同的类群。")
-    if training_state["is_training"] or segmentation_state["is_running"]:
+    if (
+        training_state["is_training"]
+        or appearance_state["is_training"]
+        or ssl_state["is_running"]
+        or segmentation_state["is_running"]
+    ):
         raise HTTPException(status_code=503, detail="训练或重分割正在占用计算资源。")
     require_trained_model()
 
@@ -1257,7 +2853,10 @@ def plot_phenotype_network(k: int = 2):
     if nx is None:
         raise HTTPException(status_code=503, detail="网络分析依赖 networkx，当前环境未安装。")
     k = min(max(int(k), 1), 5)
-    cluster_rows = get_all_cluster_prototypes()
+    cluster_rows = [
+        r for r in get_all_cluster_prototypes()
+        if r[4] and len(r[4]) == EMBEDDING_DIM * 4
+    ]
     if not cluster_rows:
         raise HTTPException(status_code=400, detail="尚未建立可用于网络分析的原型。")
     grouped = defaultdict(list)
@@ -1435,7 +3034,12 @@ async def decode_temperament(
         segmentation_mode: str = Form("adaptive"),
         segmentation_sensitivity: int = Form(70),
 ):
-    if training_state["is_training"] or segmentation_state["is_running"]:
+    if (
+        training_state["is_training"]
+        or appearance_state["is_training"]
+        or ssl_state["is_running"]
+        or segmentation_state["is_running"]
+    ):
         raise HTTPException(status_code=503, detail="引擎繁忙，无法执行自注意力追踪。")
     require_trained_model()
     require_segmentation_models()
@@ -1445,13 +3049,11 @@ async def decode_temperament(
     segmentation_sensitivity = min(max(segmentation_sensitivity, 0), 100)
 
     image_bytes = await file.read()
-    img_orig = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    img_orig = _open_rgb_with_exif(image_bytes)
     segmented = remove_background(
         img_orig, segmentation_mode, segmentation_sensitivity
     )
-    img_tensor_ready = ImageOps.pad(
-        black_composite(segmented), (224, 224), color=(0, 0, 0)
-    )
+    img_tensor_ready, _ = val_transforms.prepare_pil(segmented, bg_color=(0, 0, 0))
     tensor_in, foreground_mask = val_transforms.apply_with_mask(segmented)
     tensor_in = tensor_in.unsqueeze(0).to(DEVICE)
     foreground_mask = foreground_mask.unsqueeze(0).to(DEVICE)
@@ -1465,17 +3067,17 @@ async def decode_temperament(
                 tensor_in, fg_mask=foreground_mask, return_masks=True
             )
 
-    masks = F.interpolate(masks, size=(224, 224), mode='bilinear')[0].cpu().numpy()
+    masks = F.interpolate(masks, size=img_tensor_ready.size[::-1], mode='bilinear', align_corners=False)[0].cpu().numpy()
     gates = [g.item() for g in gates]
 
-    fig, axes = plt.subplots(1, 4, figsize=(12, 3))
+    fig, axes = plt.subplots(1, 4, figsize=(10.8, 2.8))
     img_gray = np.array(img_tensor_ready).mean(axis=-1)
 
     for i in range(4):
         # 此时的 img_gray 已无背景干扰，土壤区域为纯黑 (0)
         axes[i].imshow(img_gray, cmap='gray')
         axes[i].imshow(masks[i], cmap='jet', alpha=0.4)
-        axes[i].set_title(f"Part {i + 1}: {gates[i]:.3f}", fontsize=9)
+        axes[i].set_title(f"区域{i + 1}（门控{gates[i]:.3f}）", fontsize=9)
         axes[i].axis('off')
 
     buf = io.BytesIO()
@@ -1483,6 +3085,92 @@ async def decode_temperament(
     plt.close(fig)
     buf.seek(0)
     return Response(content=buf.getvalue(), media_type="image/png")
+
+
+@app.post("/api/inference/manifold_explain")
+async def explain_single_plant_manifold(
+        file: UploadFile = File(...),
+        segmentation_mode: str = Form("adaptive"),
+        segmentation_sensitivity: int = Form(70),
+        compare_tax_id: int = Form(-1),
+):
+    if (
+        training_state["is_training"]
+        or appearance_state["is_training"]
+        or ssl_state["is_running"]
+        or segmentation_state["is_running"]
+    ):
+        raise HTTPException(status_code=503, detail="GPU正在执行后台任务，请稍后再试。")
+    require_trained_model()
+    require_segmentation_models()
+
+    if segmentation_mode not in segmentation_engine.MODES:
+        raise HTTPException(status_code=422, detail="未知分割模式。")
+    segmentation_sensitivity = min(max(segmentation_sensitivity, 0), 100)
+
+    image_bytes = await file.read()
+    img_orig = _open_rgb_with_exif(image_bytes)
+    segmented = remove_background(
+        img_orig, segmentation_mode, segmentation_sensitivity
+    )
+    cmp_id = int(compare_tax_id) if int(compare_tax_id) > 0 else None
+
+    global model
+    with gpu_lock:
+        result = manifold_interpreter.explain_single_plant(
+            model=model,
+            device=DEVICE,
+            segmented_rgba=segmented,
+            compare_tax_id=cmp_id,
+            model_path=MODEL_PATH,
+        )
+    result.pop("figure_png_bytes", None)
+    return result
+
+
+@app.get("/api/manifold/nonconvex_summary")
+def get_manifold_nonconvex_summary():
+    if (
+        training_state["is_training"]
+        or appearance_state["is_training"]
+        or ssl_state["is_running"]
+        or segmentation_state["is_running"]
+    ):
+        raise HTTPException(status_code=503, detail="引擎繁忙，请稍后再试。")
+    require_trained_model()
+    global model
+    with gpu_lock:
+        return manifold_interpreter.summarize_species_nonconvexity(
+            model=model,
+            device=DEVICE,
+            model_path=MODEL_PATH,
+        )
+
+
+@app.get("/api/manifold/geodesic_vs_chord")
+def get_manifold_geodesic_vs_chord(tax_a_id: int, tax_b_id: int):
+    if (
+        training_state["is_training"]
+        or appearance_state["is_training"]
+        or ssl_state["is_running"]
+        or segmentation_state["is_running"]
+    ):
+        raise HTTPException(status_code=503, detail="引擎繁忙，请稍后再试。")
+    require_trained_model()
+    global model
+    try:
+        with gpu_lock:
+            result = manifold_interpreter.explain_geodesic_vs_chord(
+                model=model,
+                device=DEVICE,
+                tax_a_id=int(tax_a_id),
+                tax_b_id=int(tax_b_id),
+                model_path=MODEL_PATH,
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    result.pop("figure_png_bytes", None)
+    return result
 
 
 def get_existing_segmentation_metrics(seg_path, sensitivity):
@@ -1494,56 +3182,279 @@ def get_existing_segmentation_metrics(seg_path, sensitivity):
         return segmentation_engine.analyze_alpha(alpha, sensitivity)
 
 
+def _save_resegment_checkpoint(payload: dict):
+    try:
+        with resegment_state_file_lock:
+            RESEGMENT_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = RESEGMENT_STATE_PATH.with_suffix(".tmp")
+            tmp_path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, RESEGMENT_STATE_PATH)
+    except OSError:
+        pass
+
+
+def _sync_completed_from_backup(
+    backup_path: str,
+    seg_name_to_id: dict[str, int],
+    completed_set: set[int],
+):
+    if not backup_path:
+        return
+    bdir = Path(backup_path)
+    if not bdir.is_dir():
+        return
+    img_root = Path(IMG_DIR)
+    for bf in bdir.glob("*_seg.png"):
+        iid = seg_name_to_id.get(bf.name)
+        if iid is None or iid in completed_set:
+            continue
+        lf = img_root / bf.name
+        try:
+            if lf.exists() and lf.stat().st_mtime > bf.stat().st_mtime + 1.0:
+                completed_set.add(iid)
+        except OSError:
+            continue
+
+
+def _discover_resumable_resegment() -> dict | None:
+    """
+    Locate an unfinished batch resegmentation checkpoint, or automatically reconstruct
+    progress from the latest backups/segmentation_* directory if a prior run was interrupted.
+    """
+    records = get_all_image_records()
+    valid_records = {
+        int(iid): (op, sp)
+        for iid, op, sp in records
+        if os.path.exists(op) and os.path.exists(sp)
+    }
+    if not valid_records:
+        return None
+    seg_name_to_id = {Path(sp).name: iid for iid, (_, sp) in valid_records.items()}
+
+    completed_backup_paths: set[str] = set()
+    if RESEGMENT_STATE_PATH.is_file():
+        try:
+            saved = json.loads(RESEGMENT_STATE_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            saved = None
+        if isinstance(saved, dict):
+            saved_status = saved.get("status", "")
+            saved_bpath = str(saved.get("backup_path", ""))
+            if saved_status == "completed":
+                if saved_bpath:
+                    completed_backup_paths.add(saved_bpath)
+            else:
+                target_ids = [
+                    int(i) for i in saved.get("target_ids", [])
+                    if int(i) in valid_records
+                ]
+                completed_set = {
+                    int(i) for i in saved.get("completed_ids", [])
+                    if int(i) in valid_records
+                }
+                _sync_completed_from_backup(saved_bpath, seg_name_to_id, completed_set)
+                remaining_ids = [i for i in target_ids if i not in completed_set]
+                if target_ids and remaining_ids and len(completed_set) > 0:
+                    return {
+                        "available": True,
+                        "mode": saved.get("mode", "adaptive"),
+                        "sensitivity": int(saved.get("sensitivity", 70)),
+                        "scope": saved.get("scope", "all"),
+                        "backup_path": saved_bpath,
+                        "target_ids": target_ids,
+                        "completed_ids": sorted(completed_set),
+                        "completed_count": len(target_ids) - len(remaining_ids),
+                        "total_count": len(target_ids),
+                        "remaining_count": len(remaining_ids),
+                        "recovered": int(saved.get("recovered", 0)),
+                        "failed": int(saved.get("failed", 0)),
+                    }
+
+    # Automatic fallback: inspect latest backups/segmentation_* directory from interrupted legacy runs
+    backups_root = Path("backups")
+    if backups_root.is_dir():
+        seg_dirs = sorted(
+            (d for d in backups_root.glob("segmentation_*") if d.is_dir()),
+            key=lambda d: d.name,
+            reverse=True,
+        )
+        for bdir in seg_dirs[:2]:
+            resolved_bdir = str(bdir.resolve())
+            if resolved_bdir in completed_backup_paths:
+                break
+            target_set: set[int] = set()
+            for bf in bdir.glob("*_seg.png"):
+                iid = seg_name_to_id.get(bf.name)
+                if iid is not None:
+                    target_set.add(iid)
+            if not target_set:
+                continue
+            target_ids = sorted(target_set)
+            completed_set: set[int] = set()
+            _sync_completed_from_backup(resolved_bdir, seg_name_to_id, completed_set)
+            if 0 < len(completed_set) < len(target_ids):
+                inferred_scope = (
+                    "all" if len(target_ids) >= int(0.8 * len(valid_records)) else "suspicious"
+                )
+                return {
+                    "available": True,
+                    "mode": "adaptive",
+                    "sensitivity": 70,
+                    "scope": inferred_scope,
+                    "backup_path": resolved_bdir,
+                    "target_ids": target_ids,
+                    "completed_ids": sorted(completed_set),
+                    "completed_count": len(completed_set),
+                    "total_count": len(target_ids),
+                    "remaining_count": len(target_ids) - len(completed_set),
+                    "recovered": 0,
+                    "failed": 0,
+                }
+            break
+    return None
+
+
 def background_resegment(req: ResegmentRequest):
     if not gpu_lock.acquire(blocking=False):
         segmentation_state.update({
-            "is_running": False, "status": "failed", "message": "计算资源已被锁定。"
+            "is_running": False,
+            "stop_requested": False,
+            "status": "failed",
+            "message": "计算资源已被锁定。",
+            "eta_seconds": None,
         })
         return
 
     try:
         records = get_all_image_records()
-        targets = []
-        for record in records:
-            _, orig_path, seg_path = record
-            if not os.path.exists(orig_path) or not os.path.exists(seg_path):
-                continue
-            metrics = get_existing_segmentation_metrics(seg_path, req.sensitivity)
-            if req.scope == "all" or metrics["suspicious"]:
-                targets.append((record, metrics))
+        record_map = {
+            int(iid): (int(iid), orig_path, seg_path)
+            for iid, orig_path, seg_path in records
+            if os.path.exists(orig_path) and os.path.exists(seg_path)
+        }
 
-        segmentation_state.update({
-            "status": "running",
-            "current": 0,
-            "total": len(targets),
-            "processed": 0,
-            "recovered": 0,
-            "failed": 0,
-            "message": f"已筛选 {len(targets)} 张图像，正在准备重分割...",
-        })
-
-        if req.backup_existing and targets:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            backup_dir = Path("backups") / f"segmentation_{timestamp}"
-            backup_dir.mkdir(parents=True, exist_ok=False)
-            for (_, _, seg_path), _ in targets:
-                shutil.copy2(seg_path, backup_dir / Path(seg_path).name)
-            segmentation_state["backup_path"] = str(backup_dir.resolve())
-
-        for index, ((image_id, orig_path, seg_path), old_metrics) in enumerate(targets, 1):
+        resumed_info = _discover_resumable_resegment() if req.resume else None
+        if resumed_info is not None:
+            target_ids = [iid for iid in resumed_info["target_ids"] if iid in record_map]
+            completed_set = {
+                iid for iid in resumed_info["completed_ids"] if iid in record_map
+            }
+            backup_path_str = resumed_info["backup_path"]
+            prior_recovered = int(resumed_info.get("recovered", 0))
+            prior_failed = int(resumed_info.get("failed", 0))
+            pending_records = [
+                record_map[iid] for iid in target_ids if iid not in completed_set
+            ]
+            total_targets = len(target_ids)
+            already_done = total_targets - len(pending_records)
             segmentation_state.update({
-                "current": index,
-                "message": f"正在重分割 {index} / {len(targets)}",
+                "status": "running",
+                "stop_requested": False,
+                "current": already_done,
+                "total": total_targets,
+                "processed": already_done,
+                "recovered": prior_recovered,
+                "failed": prior_failed,
+                "backup_path": backup_path_str,
+                "eta_seconds": None,
+                "message": (
+                    f"已从断点恢复：跳过已完成{already_done}张，剩余{len(pending_records)}张待处理..."
+                ),
+            })
+        else:
+            targets_raw = []
+            for iid in sorted(record_map):
+                rec = record_map[iid]
+                _, _, seg_path = rec
+                if req.scope == "all":
+                    targets_raw.append(rec)
+                else:
+                    metrics = get_existing_segmentation_metrics(seg_path, req.sensitivity)
+                    if metrics["suspicious"]:
+                        targets_raw.append(rec)
+
+            target_ids = [rec[0] for rec in targets_raw]
+            completed_set = set()
+            pending_records = targets_raw
+            total_targets = len(target_ids)
+            backup_path_str = ""
+            segmentation_state.update({
+                "status": "running",
+                "stop_requested": False,
+                "current": 0,
+                "total": total_targets,
+                "processed": 0,
+                "recovered": 0,
+                "failed": 0,
+                "backup_path": "",
+                "eta_seconds": None,
+                "message": f"已筛选{total_targets}张图像，正在准备备份与重分割...",
+            })
+
+            if req.backup_existing and pending_records:
+                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                backup_dir = Path("backups") / f"segmentation_{timestamp}"
+                backup_dir.mkdir(parents=True, exist_ok=False)
+                for _, _, seg_path in pending_records:
+                    shutil.copy2(seg_path, backup_dir / Path(seg_path).name)
+                backup_path_str = str(backup_dir.resolve())
+                segmentation_state["backup_path"] = backup_path_str
+
+        def _persist_ckpt(status_val: str):
+            _save_resegment_checkpoint({
+                "status": status_val,
+                "mode": req.mode,
+                "sensitivity": int(req.sensitivity),
+                "scope": req.scope,
+                "backup_path": backup_path_str,
+                "target_ids": target_ids,
+                "completed_ids": sorted(completed_set),
+                "recovered": int(segmentation_state["recovered"]),
+                "failed": int(segmentation_state["failed"]),
+                "updated_at": datetime.now().isoformat(timespec="seconds"),
+            })
+
+        _persist_ckpt("running")
+
+        ema_sec_per_img = None
+        stopped_early = False
+        for step_idx, (image_id, orig_path, seg_path) in enumerate(pending_records, 1):
+            if segmentation_state.get("stop_requested", False):
+                stopped_early = True
+                break
+
+            t_img0 = time.monotonic()
+            cur_num = len(completed_set) + 1
+            remaining_now = max(0, total_targets - len(completed_set))
+            eta_val = (
+                int(round(ema_sec_per_img * remaining_now))
+                if ema_sec_per_img is not None
+                else None
+            )
+            eta_suffix = (
+                f"（预计剩余约{max(1, round(eta_val / 60))}分钟）"
+                if eta_val and eta_val >= 45
+                else (f"（预计剩余{eta_val}秒）" if eta_val else "")
+            )
+            segmentation_state.update({
+                "current": min(cur_num, total_targets),
+                "eta_seconds": eta_val,
+                "message": f"正在重分割{min(cur_num, total_targets)}/{total_targets}{eta_suffix}",
             })
             temporary_path = Path(seg_path).with_suffix(".new.png")
             try:
-                image = Image.open(orig_path).convert("RGB")
+                old_metrics = get_existing_segmentation_metrics(seg_path, req.sensitivity)
+                image = _open_rgb_with_exif(orig_path)
                 segmented, new_metrics = remove_background(
                     image, req.mode, req.sensitivity, return_metrics=True
                 )
                 segmented.save(temporary_path, format="PNG")
                 os.replace(temporary_path, seg_path)
-                segmentation_state["processed"] += 1
+                completed_set.add(int(image_id))
+                segmentation_state["processed"] = len(completed_set)
                 if (
                     new_metrics.get("recovery_used", False)
                     and new_metrics.get("quality_score", 0.0)
@@ -1555,18 +3466,57 @@ def background_resegment(req: ResegmentRequest):
                 if temporary_path.exists():
                     temporary_path.unlink()
 
-        segmentation_state.update({
-            "status": "completed",
-            "message": (
-                f"重分割完成：处理 {segmentation_state['processed']} 张，"
-                f"宽容恢复 {segmentation_state['recovered']} 张，"
-                f"失败 {segmentation_state['failed']} 张。"
-            ),
-        })
+            dt_img = max(0.01, time.monotonic() - t_img0)
+            ema_sec_per_img = (
+                dt_img
+                if ema_sec_per_img is None
+                else (0.85 * ema_sec_per_img + 0.15 * dt_img)
+            )
+            if step_idx % 10 == 0:
+                _persist_ckpt("running")
+
+        _clear_preview_cache()
+        if stopped_early:
+            _persist_ckpt("stopped")
+            rem_after = max(0, total_targets - len(completed_set))
+            segmentation_state.update({
+                "status": "stopped",
+                "eta_seconds": None,
+                "message": (
+                    f"已暂停并保存重分割断点：已完成{len(completed_set)}/{total_targets}张，"
+                    f"剩余{rem_after}张可随时继续。"
+                ),
+            })
+        else:
+            _persist_ckpt("completed")
+            segmentation_state.update({
+                "status": "completed",
+                "current": total_targets,
+                "eta_seconds": None,
+                "message": (
+                    f"重分割完成：共处理{segmentation_state['processed']}张，"
+                    f"宽容恢复{segmentation_state['recovered']}张，"
+                    f"失败{segmentation_state['failed']}张。"
+                ),
+            })
+            _record_operation(
+                "bulk_resegment",
+                item_count=max(segmentation_state["processed"], 1),
+                details=(
+                    f"范围：{req.scope}，模式：{req.mode}，灵敏度：{req.sensitivity}；"
+                    f"完成{segmentation_state['processed']}张，"
+                    f"失败{segmentation_state['failed']}张"
+                ),
+            )
     except Exception as exc:
-        segmentation_state.update({"status": "failed", "message": str(exc)})
+        segmentation_state.update({
+            "status": "failed",
+            "eta_seconds": None,
+            "message": str(exc),
+        })
     finally:
         segmentation_state["is_running"] = False
+        segmentation_state["stop_requested"] = False
         gpu_lock.release()
 
 
@@ -1575,7 +3525,12 @@ def start_resegment(
         req: ResegmentRequest,
         background_tasks: BackgroundTasks,
 ):
-    if training_state["is_training"] or maintenance_state["is_running"]:
+    if (
+        training_state["is_training"]
+        or appearance_state["is_training"]
+        or ssl_state["is_running"]
+        or maintenance_state["is_running"]
+    ):
         raise HTTPException(status_code=409, detail="训练或维护任务正在运行。")
     if segmentation_state["is_running"]:
         raise HTTPException(status_code=409, detail="已有重分割任务正在运行。")
@@ -1587,23 +3542,45 @@ def start_resegment(
 
     segmentation_state.update({
         "is_running": True,
+        "stop_requested": False,
         "status": "queued",
-        "message": "重分割任务排队中...",
-        "backup_path": "",
+        "message": "正在从断点恢复重分割任务..." if req.resume else "重分割任务排队中...",
+        "eta_seconds": None,
     })
     background_tasks.add_task(background_resegment, req)
-    return {"message": "重分割任务已启动。"}
+    return {"message": "已从断点恢复重分割任务。" if req.resume else "重分割任务已启动。"}
+
+
+@app.post("/api/taxonomy/resegment/stop")
+def stop_resegment():
+    if segmentation_state["is_running"]:
+        segmentation_state["stop_requested"] = True
+        return {"message": "已发送停止信号，当前这张图像分割完成后即自动保存断点。"}
+    return {"message": "当前没有正在运行的重分割任务。"}
 
 
 @app.get("/api/taxonomy/resegment/status")
 def get_resegment_status():
-    return segmentation_state
+    if segmentation_state["is_running"]:
+        return {
+            **segmentation_state,
+            "checkpoint_available": False,
+            "checkpoint_info": None,
+        }
+    ckpt_info = _discover_resumable_resegment()
+    return {
+        **segmentation_state,
+        "checkpoint_available": ckpt_info is not None,
+        "checkpoint_info": ckpt_info,
+    }
 
 
 @app.post("/api/taxonomy/resegment/restore")
 def restore_segmentation_backup(req: SegmentationRestoreRequest):
     if (
         training_state["is_training"]
+        or appearance_state["is_training"]
+        or ssl_state["is_running"]
         or maintenance_state["is_running"]
         or segmentation_state["is_running"]
     ):
@@ -1622,6 +3599,17 @@ def restore_segmentation_backup(req: SegmentationRestoreRequest):
         if target.exists():
             shutil.copy2(backup_file, target)
             restored += 1
+    if RESEGMENT_STATE_PATH.exists():
+        try:
+            RESEGMENT_STATE_PATH.unlink()
+        except OSError:
+            pass
+    _clear_preview_cache()
+    _record_operation(
+        "restore_segments",
+        item_count=max(restored, 1),
+        details=f"从分割备份恢复 {restored} 张图片",
+    )
     return {"message": f"已从备份恢复 {restored} 张分割图。", "restored": restored}
 
 
@@ -1658,6 +3646,8 @@ def background_prototype_rebuild(req: PrototypeRequest):
 def start_prototype_rebuild(req: PrototypeRequest, background_tasks: BackgroundTasks):
     if (
         training_state["is_training"]
+        or appearance_state["is_training"]
+        or ssl_state["is_running"]
         or maintenance_state["is_running"]
         or segmentation_state["is_running"]
     ):
@@ -1680,6 +3670,8 @@ async def import_model_package(
     global model_weights_loaded
     if (
         training_state["is_training"]
+        or appearance_state["is_training"]
+        or ssl_state["is_running"]
         or maintenance_state["is_running"]
         or segmentation_state["is_running"]
     ):
@@ -1816,6 +3808,8 @@ def export_model_package(export_token: str = Form(...)):
         raise HTTPException(status_code=403, detail="模型导出会话令牌无效，请刷新页面后重试。")
     if (
         training_state["is_training"]
+        or appearance_state["is_training"]
+        or ssl_state["is_running"]
         or maintenance_state["is_running"]
         or segmentation_state["is_running"]
     ):
@@ -1878,6 +3872,8 @@ def get_maintenance_status():
 def attention_diagnostics(sample_limit: int = 128):
     if (
         training_state["is_training"]
+        or appearance_state["is_training"]
+        or ssl_state["is_running"]
         or maintenance_state["is_running"]
         or segmentation_state["is_running"]
     ):
@@ -1895,6 +3891,8 @@ def attention_diagnostics(sample_limit: int = 128):
 def create_snapshot(req: SnapshotRequest):
     if (
         training_state["is_training"]
+        or appearance_state["is_training"]
+        or ssl_state["is_running"]
         or maintenance_state["is_running"]
         or segmentation_state["is_running"]
     ):
@@ -1913,7 +3911,12 @@ def create_snapshot(req: SnapshotRequest):
         source_db.close()
 
     copied_files = [Path(DB_PATH).name]
-    for asset in (MODEL_PATH, CHKPT_BASE_PATH):
+    for asset in (
+        MODEL_PATH,
+        CHKPT_BASE_PATH,
+        APPEARANCE_MODEL_PATH,
+        APPEARANCE_CHECKPOINT_PATH,
+    ):
         source = Path(asset)
         if source.exists():
             shutil.copy2(source, target / source.name)

@@ -18,8 +18,12 @@ MODEL_MANIFEST.json
 # Local configuration and generated files
 .env
 *.log
+.haworthia_runtime/
 apppp.py
 dist/
+brand_assets/
+evaluation_reports/
+scripts/evaluate_model_comparison.py
 hf_private_assets/
 hf_space_bundle/
 __pycache__/

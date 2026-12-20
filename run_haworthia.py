@@ -11,13 +11,24 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
+from process_lock import ProcessFileLock
+
 
 ROOT = Path(__file__).resolve().parent
 HOST = "127.0.0.1"
+LAUNCHER_LOCK_PATH = ROOT / ".haworthia_runtime" / "launcher.lock"
 
 
 def available_port(port):
+    # Connecting first catches listeners that Windows can otherwise allow a
+    # second process to shadow through a wildcard/specific-address bind pair.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.4)
+        if probe.connect_ex((HOST, port)) == 0:
+            return False
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         try:
             sock.bind((HOST, port))
         except OSError:
@@ -67,6 +78,12 @@ def parse_args():
 
 def main():
     args = parse_args()
+    launcher_lock = ProcessFileLock(LAUNCHER_LOCK_PATH)
+    if not launcher_lock.acquire():
+        raise SystemExit(
+            "Haworthia OMICS is already running. Use the existing browser window "
+            "or close the existing launcher before starting it again."
+        )
     for port in (args.backend_port, args.frontend_port):
         if not 1 <= port <= 65535:
             raise SystemExit(f"Invalid port: {port}")
@@ -146,6 +163,7 @@ def main():
     finally:
         stop_process(frontend)
         stop_process(backend)
+        launcher_lock.release()
 
 
 if __name__ == "__main__":

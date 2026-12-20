@@ -50,6 +50,10 @@ def main():
     if trained_model.is_file():
         model_status = "available local model"
     print(f"Trained phenotype model: {model_status}")
+    print(
+        "Typical appearance modes: "
+        + ("available through phenotype model" if trained_model.is_file() else "needs phenotype model")
+    )
 
     if missing_modules or missing_segmentation:
         raise SystemExit(1)
