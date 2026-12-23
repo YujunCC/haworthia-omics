@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+message: "If you use this software or phenotypic pipeline, please cite it as below."
+type: software
+title: "Haworthia OMICS: Phenotypic Encoding, Morphological Comparison, and Open-Set Identification for Haworthia"
+authors:
+  - family-names: "雨筠YujunCC"
+    orcid: "https://orcid.org/0009-0005-1741-7931"
+    website: "https://www.haworthianotes.com"
+version: 0.2.1
+date-released: 2026-12-23
+license: Apache-2.0
+url: "https://www.haworthianotes.com"
+repository-code: "https://github.com/YujunCC/haworthia-omics"
+abstract: >-
+  An open-source toolkit for Haworthia phenotyping, featuring background
+  segmentation, dual-stream DINOv2 + ConvNeXt-Tiny three-segment encoding,
+  adaptive spherical sub-prototypes, consistency verification, morphological
+  trait comparison, phenotypic dendrograms, and 2D geodesic MDS manifold
+  exploration.
+keywords:
+  - Haworthia
+  - plant phenotyping
+  - morphometrics
+  - fine-grained recognition
+  - open-set classification
