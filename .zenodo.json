@@ -1,0 +1,20 @@
+{
+  "title": "Haworthia OMICS: Phenotypic Encoding, Morphological Comparison, and Open-Set Identification for Haworthia",
+  "upload_type": "software",
+  "description": "An open-source toolkit for Haworthia phenotyping, featuring IS-Net/U2-Net background segmentation, a dual-stream DINOv2 + ConvNeXt-Tiny three-segment encoder, polymorphic contrastive learning with adaptive spherical sub-prototypes, consistency verification, deterministic morphological metrics, phenotypic dendrograms, and 2D geodesic MDS manifold mapping.",
+  "creators": [
+    {
+      "name": "雨筠YujunCC",
+      "orcid": "0009-0005-1741-7931"
+    }
+  ],
+  "license": "Apache-2.0",
+  "keywords": [
+    "Haworthia",
+    "plant phenotyping",
+    "morphometrics",
+    "fine-grained recognition",
+    "open-set classification",
+    "botany"
+  ]
+}
