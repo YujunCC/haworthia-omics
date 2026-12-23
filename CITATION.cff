@@ -8,6 +8,7 @@ authors:
     website: "https://www.haworthianotes.com"
 version: 0.2.1
 date-released: 2026-12-23
+doi: 10.5281/zenodo.25571724
 license: Apache-2.0
 url: "https://www.haworthianotes.com"
 repository-code: "https://github.com/YujunCC/haworthia-omics"
